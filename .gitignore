@@ -1,0 +1,75 @@
+﻿__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+.env
+.env.*
+!.env.example
+
+.streamlit/secrets.toml
+
+.vscode/
+.idea/
+.venv/
+venv/
+
+*.log
+.DS_Store
+Thumbs.db
+
+# Local databases - never upload
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+# Project backups - never commit
+backups/
+
+# All SQLite database files and backups
+*.db*
+
+# Ignore Windows reserved-name artifact
+/nul
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.cache/
+*.egg-info/
+
+# Temporary and backup files
+*.bak
+*.backup
+*.tmp
+*.orig
+*.rej
+
+# SQLite journal files
+*.sqlite-journal
+*.sqlite3-journal
+*.db-journal
+
+# Local environment and credentials
+.envrc
+.direnv/
+*.pem
+*.key
+credentials.json
+secrets*.json
+
+/LearnAI_Backup_04Nov/
+
+/*.png.jpeg
+/assets/images/payal_home.png
+/assets/images/payal_home.png.jpeg
+/views/*.bak*

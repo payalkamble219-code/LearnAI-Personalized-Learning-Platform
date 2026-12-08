@@ -1,0 +1,230 @@
+// LearnAI – Admin Portal ER Diagram
+// 10 Entities · 13 FK Relationships · Chen Notation with PK/FK Attribute Ovals
+// NOTE: Admin is a portal/role — there is NO Admin table in the database.
+//       This diagram shows the platform-governance entities the Admin manages.
+// Render: dot -Tpng er_admin_portal.dot -o er_admin_portal.png
+//         dot -Tsvg er_admin_portal.dot -o er_admin_portal.svg
+
+graph er_admin_portal {
+    graph [
+        label="LearnAI – Admin Portal ER Diagram\n10 Entities  ·  13 FK Relationships  ·  Chen Notation\n(Admin is a role — no Admin database entity exists)",
+        labelloc=t, fontsize=14, fontname="Helvetica-Bold",
+        rankdir=TB, splines=polyline, nodesep=0.5, ranksep=1.0,
+        bgcolor="#FFF8F0", pad=0.6, overlap=prism
+    ];
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=8, penwidth=1.2];
+
+    // ── ROOT / HUB ENTITIES ─────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#1A5276", fontcolor="white",
+          color="#0E2F44", penwidth=3];
+    students          [label="students"];
+    teachers          [label="teachers"];
+    academic_programs [label="academic_programs"];
+
+    // ── CORE PLATFORM ENTITIES ──────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#D4E6F1", fontcolor="#1A252F",
+          color="#2874A6", penwidth=2];
+    courses [label="courses"];
+
+    // ── PERMISSION JUNCTION TABLES ──────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#FDEBD0", fontcolor="#1A252F",
+          color="#D68910", penwidth=2];
+    teacher_course_permissions  [label="teacher_course_permissions"];
+    teacher_program_permissions [label="teacher_program_permissions"];
+
+    // ── MONITORED ENTITIES ──────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#D5F5E3", fontcolor="#1A252F",
+          color="#1E8449", penwidth=2];
+    enrollments               [label="enrollments"];
+    certificates              [label="certificates"];
+    assessments               [label="assessments"];
+    student_academic_profiles [label="student_academic_profiles"];
+
+    // ── RELATIONSHIP DIAMONDS ───────────────────────────────
+    node [shape=diamond, style=filled, fillcolor="#FDFEFE", color="#717D7E",
+          penwidth=1.5, fontsize=8, width=1.1, height=0.6];
+
+    ar01 [label="TAUGHT\nBY"];
+    ar02 [label="COURSE\nIN PROG"];
+    ar03 [label="ENROLL\nCOURSE"];
+    ar04 [label="ENROLL\nSTUDENT"];
+    ar05 [label="CERT\nCOURSE"];
+    ar06 [label="CERT\nSTUDENT"];
+    ar07 [label="TAKES\nASSESSMENT"];
+    ar08 [label="PROFILE\nPROG"];
+    ar09 [label="HAS ACAD\nPROFILE"];
+    ar10 [label="TCP\nCOURSE"];
+    ar11 [label="TCP\nTEACHER"];
+    ar12 [label="TPP\nPROG"];
+    ar13 [label="TPP\nTEACHER"];
+
+    // ── ATTRIBUTE OVALS ─────────────────────────────────────
+
+    // students attributes
+    node [shape=ellipse, style=filled, fillcolor="#AED6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    s_id   [label=<<u>id</u>>];
+    s_nm   [label="name"];
+    s_em   [label="email"];
+    s_xp   [label="xp_points"];
+
+    students -- s_id;
+    students -- s_nm;
+    students -- s_em;
+    students -- s_xp;
+
+    // teachers attributes
+    node [shape=ellipse, style=filled, fillcolor="#AED6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    t_id   [label=<<u>id</u>>];
+    t_nm   [label="name"];
+    t_em   [label="email"];
+    t_dep  [label="department"];
+
+    teachers -- t_id;
+    teachers -- t_nm;
+    teachers -- t_em;
+    teachers -- t_dep;
+
+    // academic_programs attributes
+    node [shape=ellipse, style=filled, fillcolor="#AED6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    ap_cd [label=<<u>code</u>>];
+    ap_nm [label="name"];
+    ap_ac [label="is_active"];
+
+    academic_programs -- ap_cd;
+    academic_programs -- ap_nm;
+    academic_programs -- ap_ac;
+
+    // courses attributes
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#1A5276",
+          penwidth=1, fontsize=8];
+    co_id  [label=<<u>id</u>>];
+    co_ttl [label="title"];
+    co_tid [label="teacher_id (FK)"];
+    co_pc  [label="program_code (FK)"];
+    co_pub [label="publication_status"];
+
+    courses -- co_id;
+    courses -- co_ttl;
+    courses -- co_tid;
+    courses -- co_pc;
+    courses -- co_pub;
+
+    // teacher_course_permissions attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tcp_tid [label=<<u>teacher_id (PK+FK)</u>>];
+    tcp_cid [label=<<u>course_id (PK+FK)</u>>];
+    tcp_gat [label="granted_at"];
+
+    teacher_course_permissions -- tcp_tid;
+    teacher_course_permissions -- tcp_cid;
+    teacher_course_permissions -- tcp_gat;
+
+    // teacher_program_permissions attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tpp_tid [label=<<u>teacher_id (PK+FK)</u>>];
+    tpp_pc  [label=<<u>program_code (PK+FK)</u>>];
+    tpp_aat [label="assigned_at"];
+
+    teacher_program_permissions -- tpp_tid;
+    teacher_program_permissions -- tpp_pc;
+    teacher_program_permissions -- tpp_aat;
+
+    // enrollments attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", color="#1E8449",
+          penwidth=1, fontsize=8];
+    en_id  [label=<<u>id</u>>];
+    en_sid [label="student_id (FK)"];
+    en_cid [label="course_id (FK)"];
+    en_pct [label="progress_pct"];
+
+    enrollments -- en_id;
+    enrollments -- en_sid;
+    enrollments -- en_cid;
+    enrollments -- en_pct;
+
+    // certificates attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", color="#1E8449",
+          penwidth=1, fontsize=8];
+    ce_id  [label=<<u>id</u>>];
+    ce_sid [label="student_id (FK)"];
+    ce_cid [label="course_id (FK)"];
+    ce_cod [label="certificate_code"];
+
+    certificates -- ce_id;
+    certificates -- ce_sid;
+    certificates -- ce_cid;
+    certificates -- ce_cod;
+
+    // assessments attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", color="#1E8449",
+          penwidth=1, fontsize=8];
+    as_id  [label=<<u>id</u>>];
+    as_sid [label="student_id (FK)"];
+    as_top [label="topic"];
+    as_pct [label="percentage"];
+
+    assessments -- as_id;
+    assessments -- as_sid;
+    assessments -- as_top;
+    assessments -- as_pct;
+
+    // student_academic_profiles attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", color="#1E8449",
+          penwidth=1, fontsize=8];
+    sap_sid [label=<<u>student_id (PK+FK)</u>>];
+    sap_pc  [label="program_code (FK)"];
+    sap_lc  [label="learner_category"];
+    sap_yr  [label="academic_year"];
+
+    student_academic_profiles -- sap_sid;
+    student_academic_profiles -- sap_pc;
+    student_academic_profiles -- sap_lc;
+    student_academic_profiles -- sap_yr;
+
+    // ── EDGES — 13 FK RELATIONSHIPS ─────────────────────────
+
+    // FK 10: courses.teacher_id → teachers.id
+    teachers -- ar01 [label="1"]; ar01 -- courses [label="N"];
+
+    // FK 11: courses.program_code → academic_programs.code
+    academic_programs -- ar02 [label="1"]; ar02 -- courses [label="N"];
+
+    // FK 12: enrollments.course_id → courses.id
+    courses -- ar03 [label="1"]; ar03 -- enrollments [label="N"];
+
+    // FK 13: enrollments.student_id → students.id
+    students -- ar04 [label="1"]; ar04 -- enrollments [label="N"];
+
+    // FK 05: certificates.course_id → courses.id
+    courses -- ar05 [label="1"]; ar05 -- certificates [label="N"];
+
+    // FK 06: certificates.student_id → students.id
+    students -- ar06 [label="1"]; ar06 -- certificates [label="N"];
+
+    // FK 01: assessments.student_id → students.id
+    students -- ar07 [label="1"]; ar07 -- assessments [label="N"];
+
+    // FK 19: student_academic_profiles.program_code → academic_programs.code
+    academic_programs -- ar08 [label="1"]; ar08 -- student_academic_profiles [label="N"];
+
+    // FK 20: student_academic_profiles.student_id → students.id
+    students -- ar09 [label="1"]; ar09 -- student_academic_profiles [label="1"];
+
+    // FK 24: teacher_course_permissions.course_id → courses.id
+    courses -- ar10 [label="M"]; ar10 -- teacher_course_permissions [label="N"];
+
+    // FK 25: teacher_course_permissions.teacher_id → teachers.id
+    teachers -- ar11 [label="M"]; ar11 -- teacher_course_permissions [label="N"];
+
+    // FK 26: teacher_program_permissions.program_code → academic_programs.code
+    academic_programs -- ar12 [label="M"]; ar12 -- teacher_program_permissions [label="N"];
+
+    // FK 27: teacher_program_permissions.teacher_id → teachers.id
+    teachers -- ar13 [label="M"]; ar13 -- teacher_program_permissions [label="N"];
+}

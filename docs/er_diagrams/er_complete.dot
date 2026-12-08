@@ -1,0 +1,221 @@
+// LearnAI – Complete Entity-Relationship Diagram
+// 26 Entities · 34 Verified FK Relationships · Chen Notation
+// Generated for MCA Project Documentation
+// Render: dot -Tpng er_complete.dot -o er_complete.png
+//         dot -Tsvg er_complete.dot -o er_complete.svg
+
+graph er_complete {
+    graph [
+        label="LearnAI – Complete Entity-Relationship Diagram\n26 Entities  ·  34 Verified FK Relationships  ·  Chen Notation\n(Entities = Rectangles, Relationships = Diamonds)",
+        labelloc=t, fontsize=16, fontname="Helvetica-Bold",
+        rankdir=LR, splines=polyline, nodesep=0.55, ranksep=1.2,
+        bgcolor="#F5F5F5", pad=0.7, overlap=prism
+    ];
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=8, penwidth=1.2];
+
+    // ══════════════════════════════════════════════════════
+    //  HUB / ROOT ENTITIES  (no outgoing FKs — referenced by all)
+    // ══════════════════════════════════════════════════════
+    node [shape=box, style="filled,bold", fillcolor="#1A5276", fontcolor="white",
+          color="#0E2F44", penwidth=2.5];
+    students          [label="students"];
+    teachers          [label="teachers"];
+    academic_programs [label="academic_programs"];
+
+    // ══════════════════════════════════════════════════════
+    //  COURSE HIERARCHY
+    // ══════════════════════════════════════════════════════
+    node [shape=box, style="filled,bold", fillcolor="#D4E6F1", fontcolor="#1A252F",
+          color="#2874A6", penwidth=2];
+    courses         [label="courses"];
+    course_chapters [label="course_chapters"];
+    course_topics   [label="course_topics"];
+
+    // ══════════════════════════════════════════════════════
+    //  STUDENT ACTIVITY ENTITIES
+    // ══════════════════════════════════════════════════════
+    node [shape=box, style="filled,bold", fillcolor="#D5F5E3", fontcolor="#1A252F",
+          color="#1E8449", penwidth=2];
+    enrollments              [label="enrollments"];
+    assessments              [label="assessments"];
+    quiz_progress            [label="quiz_progress"];
+    certificates             [label="certificates"];
+    chat_history             [label="chat_history"];
+    recommendations          [label="recommendations"];
+    student_badges           [label="student_badges"];
+    student_academic_profiles[label="student_academic_profiles"];
+    topic_progress           [label="topic_progress"];
+    topic_quiz_attempts      [label="topic_quiz_attempts"];
+    submissions              [label="submissions"];
+
+    // ══════════════════════════════════════════════════════
+    //  TEACHER / CONTENT ENTITIES
+    // ══════════════════════════════════════════════════════
+    node [shape=box, style="filled,bold", fillcolor="#FDEBD0", fontcolor="#1A252F",
+          color="#D68910", penwidth=2];
+    assignments                  [label="assignments"];
+    lesson_resources             [label="lesson_resources"];
+    topic_resources              [label="topic_resources"];
+    topic_quizzes                [label="topic_quizzes"];
+    topic_quiz_questions         [label="topic_quiz_questions"];
+    teacher_course_permissions   [label="teacher_course_permissions"];
+    teacher_program_permissions  [label="teacher_program_permissions"];
+
+    // ══════════════════════════════════════════════════════
+    //  FAMILY ENTITIES
+    // ══════════════════════════════════════════════════════
+    node [shape=box, style="filled,bold", fillcolor="#F9EBF8", fontcolor="#1A252F",
+          color="#8E44AD", penwidth=2];
+    parents      [label="parents"];
+    parent_notes [label="parent_notes"];
+
+    // ══════════════════════════════════════════════════════
+    //  RELATIONSHIP DIAMOND NODES  (one per FK)
+    // ══════════════════════════════════════════════════════
+    node [shape=diamond, style=filled, fillcolor="#FDFEFE",
+          color="#717D7E", penwidth=1.5, fontsize=8,
+          width=1.1, height=0.6, fontname="Helvetica"];
+
+    r01 [label="TAKES\nASSESSMENT"];
+    r02 [label="ASSIGN\nCOURSE"];
+    r03 [label="ASSIGN\nTEACHER"];
+    r04 [label="ASSIGN\nTOPIC"];
+    r05 [label="CERT\nCOURSE"];
+    r06 [label="CERT\nSTUDENT"];
+    r07 [label="CHATS"];
+    r08 [label="HAS\nCHAPTER"];
+    r09 [label="HAS\nTOPIC"];
+    r10 [label="TAUGHT\nBY"];
+    r11 [label="COURSE\nIN PROG"];
+    r12 [label="ENROLL\nCOURSE"];
+    r13 [label="ENROLL\nSTUDENT"];
+    r14 [label="HAS\nLESSON RES"];
+    r15 [label="NOTE\nFOR"];
+    r16 [label="PARENT\nOF"];
+    r17 [label="TRACKS\nQUIZ"];
+    r18 [label="RECEIVES\nREC"];
+    r19 [label="PROFILE\nPROG"];
+    r20 [label="HAS ACAD\nPROFILE"];
+    r21 [label="EARNS\nBADGE"];
+    r22 [label="SUBMITS\nSTUDENT"];
+    r23 [label="SUBMITS\nASSIGN"];
+    r24 [label="TCP\nCOURSE"];
+    r25 [label="TCP\nTEACHER"];
+    r26 [label="TPP\nPROG"];
+    r27 [label="TPP\nTEACHER"];
+    r28 [label="TOPIC PROG\nTOPIC"];
+    r29 [label="TOPIC PROG\nSTUDENT"];
+    r30 [label="ATTEMPT\nSTUDENT"];
+    r31 [label="ATTEMPT\nQUIZ"];
+    r32 [label="HAS\nQUESTION"];
+    r33 [label="HAS\nQUIZ"];
+    r34 [label="HAS\nRESOURCE"];
+
+    // ══════════════════════════════════════════════════════
+    //  EDGES — 34 FK RELATIONSHIPS
+    //  Format:  one_side -- diamond [label="1"] ; diamond -- many_side [label="N"]
+    // ══════════════════════════════════════════════════════
+
+    // FK 01: assessments.student_id → students.id
+    students -- r01 [label="1"]; r01 -- assessments [label="N"];
+
+    // FK 02: assignments.course_id → courses.id
+    courses -- r02 [label="1"]; r02 -- assignments [label="N"];
+
+    // FK 03: assignments.teacher_id → teachers.id
+    teachers -- r03 [label="1"]; r03 -- assignments [label="N"];
+
+    // FK 04: assignments.topic_id → course_topics.id
+    course_topics -- r04 [label="1"]; r04 -- assignments [label="N"];
+
+    // FK 05: certificates.course_id → courses.id
+    courses -- r05 [label="1"]; r05 -- certificates [label="N"];
+
+    // FK 06: certificates.student_id → students.id
+    students -- r06 [label="1"]; r06 -- certificates [label="N"];
+
+    // FK 07: chat_history.student_id → students.id
+    students -- r07 [label="1"]; r07 -- chat_history [label="N"];
+
+    // FK 08: course_chapters.course_id → courses.id
+    courses -- r08 [label="1"]; r08 -- course_chapters [label="N"];
+
+    // FK 09: course_topics.chapter_id → course_chapters.id
+    course_chapters -- r09 [label="1"]; r09 -- course_topics [label="N"];
+
+    // FK 10: courses.teacher_id → teachers.id
+    teachers -- r10 [label="1"]; r10 -- courses [label="N"];
+
+    // FK 11: courses.program_code → academic_programs.code
+    academic_programs -- r11 [label="1"]; r11 -- courses [label="N"];
+
+    // FK 12: enrollments.course_id → courses.id
+    courses -- r12 [label="1"]; r12 -- enrollments [label="N"];
+
+    // FK 13: enrollments.student_id → students.id
+    students -- r13 [label="1"]; r13 -- enrollments [label="N"];
+
+    // FK 14: lesson_resources.course_id → courses.id
+    courses -- r14 [label="1"]; r14 -- lesson_resources [label="N"];
+
+    // FK 15: parent_notes.student_id → students.id
+    students -- r15 [label="1"]; r15 -- parent_notes [label="N"];
+
+    // FK 16: parents.student_id → students.id
+    students -- r16 [label="1"]; r16 -- parents [label="N"];
+
+    // FK 17: quiz_progress.student_id → students.id
+    students -- r17 [label="1"]; r17 -- quiz_progress [label="N"];
+
+    // FK 18: recommendations.student_id → students.id
+    students -- r18 [label="1"]; r18 -- recommendations [label="N"];
+
+    // FK 19: student_academic_profiles.program_code → academic_programs.code
+    academic_programs -- r19 [label="1"]; r19 -- student_academic_profiles [label="N"];
+
+    // FK 20: student_academic_profiles.student_id → students.id
+    students -- r20 [label="1"]; r20 -- student_academic_profiles [label="1"];
+
+    // FK 21: student_badges.student_id → students.id
+    students -- r21 [label="1"]; r21 -- student_badges [label="N"];
+
+    // FK 22: submissions.student_id → students.id
+    students -- r22 [label="1"]; r22 -- submissions [label="N"];
+
+    // FK 23: submissions.assignment_id → assignments.id
+    assignments -- r23 [label="1"]; r23 -- submissions [label="N"];
+
+    // FK 24: teacher_course_permissions.course_id → courses.id
+    courses -- r24 [label="M"]; r24 -- teacher_course_permissions [label="N"];
+
+    // FK 25: teacher_course_permissions.teacher_id → teachers.id
+    teachers -- r25 [label="M"]; r25 -- teacher_course_permissions [label="N"];
+
+    // FK 26: teacher_program_permissions.program_code → academic_programs.code
+    academic_programs -- r26 [label="M"]; r26 -- teacher_program_permissions [label="N"];
+
+    // FK 27: teacher_program_permissions.teacher_id → teachers.id
+    teachers -- r27 [label="M"]; r27 -- teacher_program_permissions [label="N"];
+
+    // FK 28: topic_progress.topic_id → course_topics.id
+    course_topics -- r28 [label="1"]; r28 -- topic_progress [label="N"];
+
+    // FK 29: topic_progress.student_id → students.id
+    students -- r29 [label="1"]; r29 -- topic_progress [label="N"];
+
+    // FK 30: topic_quiz_attempts.student_id → students.id
+    students -- r30 [label="1"]; r30 -- topic_quiz_attempts [label="N"];
+
+    // FK 31: topic_quiz_attempts.quiz_id → topic_quizzes.id
+    topic_quizzes -- r31 [label="1"]; r31 -- topic_quiz_attempts [label="N"];
+
+    // FK 32: topic_quiz_questions.quiz_id → topic_quizzes.id
+    topic_quizzes -- r32 [label="1"]; r32 -- topic_quiz_questions [label="N"];
+
+    // FK 33: topic_quizzes.topic_id → course_topics.id
+    course_topics -- r33 [label="1"]; r33 -- topic_quizzes [label="N"];
+
+    // FK 34: topic_resources.topic_id → course_topics.id
+    course_topics -- r34 [label="1"]; r34 -- topic_resources [label="N"];
+}

@@ -1,0 +1,148 @@
+// LearnAI – Parent Portal ER Diagram
+// 6 Entities · 6 FK Relationships · Chen Notation with PK/FK Attribute Ovals
+// NOTE: parents and parent_notes are INDEPENDENT relationships with students.
+//       There is NO direct FK from parent_notes to parents in the database.
+// Render: dot -Tpng er_parent_portal.dot -o er_parent_portal.png
+//         dot -Tsvg er_parent_portal.dot -o er_parent_portal.svg
+
+graph er_parent_portal {
+    graph [
+        label="LearnAI – Parent Portal ER Diagram\n6 Entities  ·  6 FK Relationships  ·  Chen Notation\n(parents and parent_notes each link independently to students)",
+        labelloc=t, fontsize=14, fontname="Helvetica-Bold",
+        rankdir=TB, splines=polyline, nodesep=0.6, ranksep=1.2,
+        bgcolor="#FDF3FF", pad=0.6, overlap=prism
+    ];
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=8, penwidth=1.2];
+
+    // ── CENTRAL HUB ENTITY ──────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#1A5276", fontcolor="white",
+          color="#0E2F44", penwidth=3];
+    students [label="students"];
+
+    // ── PARENT ENTITIES ─────────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#E8DAEF", fontcolor="#1A252F",
+          color="#8E44AD", penwidth=2];
+    parents      [label="parents"];
+    parent_notes [label="parent_notes"];
+
+    // ── REFERENCED ENTITIES ─────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#D4E6F1", fontcolor="#1A252F",
+          color="#2874A6", penwidth=2];
+    courses      [label="courses"];
+    enrollments  [label="enrollments"];
+    certificates [label="certificates"];
+
+    // ── RELATIONSHIP DIAMONDS ───────────────────────────────
+    node [shape=diamond, style=filled, fillcolor="#FDFEFE", color="#717D7E",
+          penwidth=1.5, fontsize=8, width=1.1, height=0.6];
+
+    pr01 [label="PARENT\nOF"];
+    pr02 [label="NOTE\nFOR"];
+    pr03 [label="CERT\nCOURSE"];
+    pr04 [label="CERT\nSTUDENT"];
+    pr05 [label="ENROLL\nCOURSE"];
+    pr06 [label="ENROLL\nSTUDENT"];
+
+    // ── ATTRIBUTE OVALS ─────────────────────────────────────
+
+    // students attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", color="#1E8449",
+          penwidth=1, fontsize=8];
+    s_id   [label=<<u>id</u>>];
+    s_nm   [label="name"];
+    s_em   [label="email"];
+    s_goal [label="goal"];
+    s_xp   [label="xp_points"];
+
+    students -- s_id;
+    students -- s_nm;
+    students -- s_em;
+    students -- s_goal;
+    students -- s_xp;
+
+    // parents attributes
+    node [shape=ellipse, style=filled, fillcolor="#E8DAEF", color="#8E44AD",
+          penwidth=1, fontsize=8];
+    p_id   [label=<<u>id</u>>];
+    p_sid  [label="student_id (FK)"];
+    p_pnm  [label="parent_name"];
+    p_pem  [label="parent_email"];
+    p_phn  [label="phone"];
+
+    parents -- p_id;
+    parents -- p_sid;
+    parents -- p_pnm;
+    parents -- p_pem;
+    parents -- p_phn;
+
+    // parent_notes attributes
+    node [shape=ellipse, style=filled, fillcolor="#E8DAEF", color="#8E44AD",
+          penwidth=1, fontsize=8];
+    pn_id  [label=<<u>id</u>>];
+    pn_sid [label="student_id (FK)"];
+    pn_pnm [label="parent_name"];
+    pn_msg [label="message"];
+    pn_at  [label="created_at"];
+
+    parent_notes -- pn_id;
+    parent_notes -- pn_sid;
+    parent_notes -- pn_pnm;
+    parent_notes -- pn_msg;
+    parent_notes -- pn_at;
+
+    // courses attributes (referenced)
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    co_id  [label=<<u>id</u>>];
+    co_ttl [label="title"];
+
+    courses -- co_id;
+    courses -- co_ttl;
+
+    // enrollments attributes (referenced — parents view child progress)
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    en_id  [label=<<u>id</u>>];
+    en_sid [label="student_id (FK)"];
+    en_cid [label="course_id (FK)"];
+    en_pct [label="progress_pct"];
+
+    enrollments -- en_id;
+    enrollments -- en_sid;
+    enrollments -- en_cid;
+    enrollments -- en_pct;
+
+    // certificates attributes (referenced — parents view achievements)
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#2874A6",
+          penwidth=1, fontsize=8];
+    ce_id  [label=<<u>id</u>>];
+    ce_sid [label="student_id (FK)"];
+    ce_cid [label="course_id (FK)"];
+    ce_cod [label="certificate_code"];
+
+    certificates -- ce_id;
+    certificates -- ce_sid;
+    certificates -- ce_cid;
+    certificates -- ce_cod;
+
+    // ── EDGES — 6 FK RELATIONSHIPS ───────────────────────────
+
+    // FK 16: parents.student_id → students.id
+    students -- pr01 [label="1"]; pr01 -- parents [label="N"];
+
+    // FK 15: parent_notes.student_id → students.id
+    students -- pr02 [label="1"]; pr02 -- parent_notes [label="N"];
+
+    // FK 05: certificates.course_id → courses.id
+    courses -- pr03 [label="1"]; pr03 -- certificates [label="N"];
+
+    // FK 06: certificates.student_id → students.id
+    students -- pr04 [label="1"]; pr04 -- certificates [label="N"];
+
+    // FK 12: enrollments.course_id → courses.id
+    courses -- pr05 [label="1"]; pr05 -- enrollments [label="N"];
+
+    // FK 13: enrollments.student_id → students.id
+    students -- pr06 [label="1"]; pr06 -- enrollments [label="N"];
+}

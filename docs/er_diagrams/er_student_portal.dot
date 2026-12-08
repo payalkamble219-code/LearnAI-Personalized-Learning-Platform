@@ -1,0 +1,314 @@
+// LearnAI – Student Portal ER Diagram
+// 17 Entities · 17 FK Relationships · Chen Notation with PK/FK Attribute Ovals
+// Render: dot -Tpng er_student_portal.dot -o er_student_portal.png
+//         dot -Tsvg er_student_portal.dot -o er_student_portal.svg
+
+graph er_student_portal {
+    graph [
+        label="LearnAI – Student Portal ER Diagram\n17 Entities  ·  17 FK Relationships  ·  Chen Notation",
+        labelloc=t, fontsize=15, fontname="Helvetica-Bold",
+        rankdir=TB, splines=polyline, nodesep=0.5, ranksep=1.0,
+        bgcolor="#F0FFF4", pad=0.6, overlap=prism
+    ];
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=8, penwidth=1.2];
+
+    // ── CENTRAL ENTITY ──────────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#1A5276", fontcolor="white",
+          color="#0E2F44", penwidth=3];
+    students [label="students"];
+
+    // ── REFERENCED ENTITIES (lighter blue) ──────────────────
+    node [shape=box, style="filled,bold", fillcolor="#AED6F1", fontcolor="#1A252F",
+          color="#2874A6", penwidth=2];
+    courses         [label="courses"];
+    academic_programs [label="academic_programs"];
+    topic_quizzes   [label="topic_quizzes"];
+    assignments     [label="assignments"];
+    course_topics   [label="course_topics"];
+
+    // ── STUDENT-OWNED ENTITIES (green) ──────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#D5F5E3", fontcolor="#1A252F",
+          color="#1E8449", penwidth=2];
+    enrollments               [label="enrollments"];
+    assessments               [label="assessments"];
+    quiz_progress             [label="quiz_progress"];
+    certificates              [label="certificates"];
+    chat_history              [label="chat_history"];
+    recommendations           [label="recommendations"];
+    student_badges            [label="student_badges"];
+    student_academic_profiles [label="student_academic_profiles"];
+    topic_progress            [label="topic_progress"];
+    topic_quiz_attempts       [label="topic_quiz_attempts"];
+    submissions               [label="submissions"];
+
+    // ── RELATIONSHIP DIAMONDS ───────────────────────────────
+    node [shape=diamond, style=filled, fillcolor="#FDFEFE", color="#717D7E",
+          penwidth=1.5, fontsize=8, width=1.1, height=0.6];
+
+    sr01 [label="TAKES\nASSESSMENT"];
+    sr02 [label="CERT\nCOURSE"];
+    sr03 [label="CERT\nSTUDENT"];
+    sr04 [label="CHATS"];
+    sr05 [label="ENROLL\nCOURSE"];
+    sr06 [label="ENROLL\nSTUDENT"];
+    sr07 [label="TRACKS\nQUIZ"];
+    sr08 [label="RECEIVES\nREC"];
+    sr09 [label="PROFILE\nPROG"];
+    sr10 [label="HAS ACAD\nPROFILE"];
+    sr11 [label="EARNS\nBADGE"];
+    sr12 [label="SUBMITS\nSTUDENT"];
+    sr13 [label="SUBMITS\nASSIGN"];
+    sr14 [label="TOPIC PROG\nTOPIC"];
+    sr15 [label="TOPIC PROG\nSTUDENT"];
+    sr16 [label="ATTEMPT\nSTUDENT"];
+    sr17 [label="ATTEMPT\nQUIZ"];
+
+    // ── ATTRIBUTE OVALS ─────────────────────────────────────
+    // PK attributes: underlined label (HTML)
+    // FK attributes: labelled with (FK)
+    // Important attributes: selected 2-3 per entity
+
+    // students attributes
+    node [shape=ellipse, style=filled, fillcolor="#D5F5E3", fontcolor="#1A252F",
+          color="#1E8449", penwidth=1, fontsize=8];
+    s_id     [label=<<u>id</u>>];
+    s_name   [label="name"];
+    s_email  [label="email"];
+    s_goal   [label="goal"];
+    s_xp     [label="xp_points"];
+    s_streak [label="streak_days"];
+    s_skill  [label="skill_level"];
+
+    students -- s_id;
+    students -- s_name;
+    students -- s_email;
+    students -- s_goal;
+    students -- s_xp;
+    students -- s_streak;
+    students -- s_skill;
+
+    // enrollments attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    en_id   [label=<<u>id</u>>];
+    en_sid  [label="student_id (FK)"];
+    en_cid  [label="course_id (FK)"];
+    en_pct  [label="progress_pct"];
+    en_at   [label="enrolled_at"];
+
+    enrollments -- en_id;
+    enrollments -- en_sid;
+    enrollments -- en_cid;
+    enrollments -- en_pct;
+    enrollments -- en_at;
+
+    // assessments attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    as_id  [label=<<u>id</u>>];
+    as_sid [label="student_id (FK)"];
+    as_top [label="topic"];
+    as_pct [label="percentage"];
+    as_ms  [label="mastery_status"];
+
+    assessments -- as_id;
+    assessments -- as_sid;
+    assessments -- as_top;
+    assessments -- as_pct;
+    assessments -- as_ms;
+
+    // quiz_progress attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    qp_sid [label=<<u>student_id (PK+FK)</u>>];
+    qp_top [label=<<u>topic (PK)</u>>];
+    qp_lvl [label="unlocked_level"];
+    qp_ms  [label="mastery_status"];
+
+    quiz_progress -- qp_sid;
+    quiz_progress -- qp_top;
+    quiz_progress -- qp_lvl;
+    quiz_progress -- qp_ms;
+
+    // certificates attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    ce_id  [label=<<u>id</u>>];
+    ce_sid [label="student_id (FK)"];
+    ce_cid [label="course_id (FK)"];
+    ce_cod [label="certificate_code"];
+    ce_gr  [label="grade_honors"];
+
+    certificates -- ce_id;
+    certificates -- ce_sid;
+    certificates -- ce_cid;
+    certificates -- ce_cod;
+    certificates -- ce_gr;
+
+    // chat_history attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    ch_id  [label=<<u>id</u>>];
+    ch_sid [label="student_id (FK)"];
+    ch_rol [label="role"];
+    ch_ts  [label="timestamp"];
+
+    chat_history -- ch_id;
+    chat_history -- ch_sid;
+    chat_history -- ch_rol;
+    chat_history -- ch_ts;
+
+    // recommendations attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    rc_id  [label=<<u>id</u>>];
+    rc_sid [label="student_id (FK)"];
+    rc_ttl [label="title"];
+    rc_cat [label="category"];
+    rc_pri [label="priority"];
+
+    recommendations -- rc_id;
+    recommendations -- rc_sid;
+    recommendations -- rc_ttl;
+    recommendations -- rc_cat;
+    recommendations -- rc_pri;
+
+    // student_badges attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    sb_id  [label=<<u>id</u>>];
+    sb_sid [label="student_id (FK)"];
+    sb_bk  [label="badge_key"];
+    sb_bn  [label="badge_name"];
+
+    student_badges -- sb_id;
+    student_badges -- sb_sid;
+    student_badges -- sb_bk;
+    student_badges -- sb_bn;
+
+    // student_academic_profiles attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    sap_sid [label=<<u>student_id (PK+FK)</u>>];
+    sap_pc  [label="program_code (FK)"];
+    sap_lc  [label="learner_category"];
+    sap_yr  [label="academic_year"];
+
+    student_academic_profiles -- sap_sid;
+    student_academic_profiles -- sap_pc;
+    student_academic_profiles -- sap_lc;
+    student_academic_profiles -- sap_yr;
+
+    // topic_progress attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    tp_sid [label=<<u>student_id (PK+FK)</u>>];
+    tp_tid [label=<<u>topic_id (PK+FK)</u>>];
+    tp_cmp [label="completed"];
+    tp_at  [label="completed_at"];
+
+    topic_progress -- tp_sid;
+    topic_progress -- tp_tid;
+    topic_progress -- tp_cmp;
+    topic_progress -- tp_at;
+
+    // topic_quiz_attempts attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    tqa_id  [label=<<u>id</u>>];
+    tqa_sid [label="student_id (FK)"];
+    tqa_qid [label="quiz_id (FK)"];
+    tqa_pct [label="percentage"];
+    tqa_psd [label="passed"];
+
+    topic_quiz_attempts -- tqa_id;
+    topic_quiz_attempts -- tqa_sid;
+    topic_quiz_attempts -- tqa_qid;
+    topic_quiz_attempts -- tqa_pct;
+    topic_quiz_attempts -- tqa_psd;
+
+    // submissions attributes
+    node [shape=ellipse, style=filled, fillcolor="#EBF5FB", color="#2874A6"];
+    su_id  [label=<<u>id</u>>];
+    su_sid [label="student_id (FK)"];
+    su_aid [label="assignment_id (FK)"];
+    su_st  [label="status"];
+    su_xp  [label="score_xp"];
+
+    submissions -- su_id;
+    submissions -- su_sid;
+    submissions -- su_aid;
+    submissions -- su_st;
+    submissions -- su_xp;
+
+    // Referenced entity PKs only
+    node [shape=ellipse, style=filled, fillcolor="#D6EAF8", color="#2874A6"];
+    co_id    [label=<<u>id</u>>];
+    co_ttl   [label="title"];
+    courses -- co_id;
+    courses -- co_ttl;
+
+    ap_cd    [label=<<u>code</u>>];
+    ap_nm    [label="name"];
+    academic_programs -- ap_cd;
+    academic_programs -- ap_nm;
+
+    tq_id    [label=<<u>id</u>>];
+    tq_ttl   [label="title"];
+    topic_quizzes -- tq_id;
+    topic_quizzes -- tq_ttl;
+
+    an_id    [label=<<u>id</u>>];
+    an_ttl   [label="title"];
+    assignments -- an_id;
+    assignments -- an_ttl;
+
+    ct_id    [label=<<u>id</u>>];
+    ct_ttl   [label="title"];
+    course_topics -- ct_id;
+    course_topics -- ct_ttl;
+
+    // ── EDGES — 17 FK RELATIONSHIPS ─────────────────────────
+
+    // FK 01: assessments.student_id → students.id
+    students -- sr01 [label="1"]; sr01 -- assessments [label="N"];
+
+    // FK 05: certificates.course_id → courses.id
+    courses -- sr02 [label="1"]; sr02 -- certificates [label="N"];
+
+    // FK 06: certificates.student_id → students.id
+    students -- sr03 [label="1"]; sr03 -- certificates [label="N"];
+
+    // FK 07: chat_history.student_id → students.id
+    students -- sr04 [label="1"]; sr04 -- chat_history [label="N"];
+
+    // FK 12: enrollments.course_id → courses.id
+    courses -- sr05 [label="1"]; sr05 -- enrollments [label="N"];
+
+    // FK 13: enrollments.student_id → students.id
+    students -- sr06 [label="1"]; sr06 -- enrollments [label="N"];
+
+    // FK 17: quiz_progress.student_id → students.id
+    students -- sr07 [label="1"]; sr07 -- quiz_progress [label="N"];
+
+    // FK 18: recommendations.student_id → students.id
+    students -- sr08 [label="1"]; sr08 -- recommendations [label="N"];
+
+    // FK 19: student_academic_profiles.program_code → academic_programs.code
+    academic_programs -- sr09 [label="1"]; sr09 -- student_academic_profiles [label="N"];
+
+    // FK 20: student_academic_profiles.student_id → students.id
+    students -- sr10 [label="1"]; sr10 -- student_academic_profiles [label="1"];
+
+    // FK 21: student_badges.student_id → students.id
+    students -- sr11 [label="1"]; sr11 -- student_badges [label="N"];
+
+    // FK 22: submissions.student_id → students.id
+    students -- sr12 [label="1"]; sr12 -- submissions [label="N"];
+
+    // FK 23: submissions.assignment_id → assignments.id
+    assignments -- sr13 [label="1"]; sr13 -- submissions [label="N"];
+
+    // FK 28: topic_progress.topic_id → course_topics.id
+    course_topics -- sr14 [label="1"]; sr14 -- topic_progress [label="N"];
+
+    // FK 29: topic_progress.student_id → students.id
+    students -- sr15 [label="1"]; sr15 -- topic_progress [label="N"];
+
+    // FK 30: topic_quiz_attempts.student_id → students.id
+    students -- sr16 [label="1"]; sr16 -- topic_quiz_attempts [label="N"];
+
+    // FK 31: topic_quiz_attempts.quiz_id → topic_quizzes.id
+    topic_quizzes -- sr17 [label="1"]; sr17 -- topic_quiz_attempts [label="N"];
+}

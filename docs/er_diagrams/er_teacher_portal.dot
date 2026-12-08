@@ -1,0 +1,276 @@
+// LearnAI – Teacher Portal ER Diagram
+// 12 Entities · 15 FK Relationships · Chen Notation with PK/FK Attribute Ovals
+// Render: dot -Tpng er_teacher_portal.dot -o er_teacher_portal.png
+//         dot -Tsvg er_teacher_portal.dot -o er_teacher_portal.svg
+
+graph er_teacher_portal {
+    graph [
+        label="LearnAI – Teacher Portal ER Diagram\n12 Entities  ·  15 FK Relationships  ·  Chen Notation",
+        labelloc=t, fontsize=15, fontname="Helvetica-Bold",
+        rankdir=TB, splines=polyline, nodesep=0.5, ranksep=1.0,
+        bgcolor="#FFFDF0", pad=0.6, overlap=prism
+    ];
+    node [fontname="Helvetica", fontsize=10];
+    edge [fontname="Helvetica", fontsize=8, penwidth=1.2];
+
+    // ── CENTRAL ENTITY ──────────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#784212", fontcolor="white",
+          color="#4A235A", penwidth=3];
+    teachers [label="teachers"];
+
+    // ── REFERENCED ROOT ENTITY ──────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#AED6F1", fontcolor="#1A252F",
+          color="#2874A6", penwidth=2];
+    academic_programs [label="academic_programs"];
+
+    // ── COURSE HIERARCHY ────────────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#D4E6F1", fontcolor="#1A252F",
+          color="#1A5276", penwidth=2];
+    courses         [label="courses"];
+    course_chapters [label="course_chapters"];
+    course_topics   [label="course_topics"];
+
+    // ── TEACHER-MANAGED ENTITIES ────────────────────────────
+    node [shape=box, style="filled,bold", fillcolor="#FDEBD0", fontcolor="#1A252F",
+          color="#D68910", penwidth=2];
+    assignments                 [label="assignments"];
+    lesson_resources            [label="lesson_resources"];
+    topic_resources             [label="topic_resources"];
+    topic_quizzes               [label="topic_quizzes"];
+    topic_quiz_questions        [label="topic_quiz_questions"];
+    teacher_course_permissions  [label="teacher_course_permissions"];
+    teacher_program_permissions [label="teacher_program_permissions"];
+
+    // ── RELATIONSHIP DIAMONDS ───────────────────────────────
+    node [shape=diamond, style=filled, fillcolor="#FDFEFE", color="#717D7E",
+          penwidth=1.5, fontsize=8, width=1.1, height=0.6];
+
+    tr01 [label="ASSIGN\nCOURSE"];
+    tr02 [label="ASSIGN\nTEACHER"];
+    tr03 [label="ASSIGN\nTOPIC"];
+    tr04 [label="HAS\nCHAPTER"];
+    tr05 [label="HAS\nTOPIC"];
+    tr06 [label="TAUGHT\nBY"];
+    tr07 [label="COURSE\nIN PROG"];
+    tr08 [label="HAS\nLESSON RES"];
+    tr09 [label="TCP\nCOURSE"];
+    tr10 [label="TCP\nTEACHER"];
+    tr11 [label="TPP\nPROG"];
+    tr12 [label="TPP\nTEACHER"];
+    tr13 [label="HAS\nQUESTION"];
+    tr14 [label="HAS\nQUIZ"];
+    tr15 [label="HAS\nRESOURCE"];
+
+    // ── ATTRIBUTE OVALS ─────────────────────────────────────
+
+    // teachers attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    t_id   [label=<<u>id</u>>];
+    t_nm   [label="name"];
+    t_em   [label="email"];
+    t_dep  [label="department"];
+    t_prof [label="profession"];
+    t_spec [label="specialization"];
+    t_exp  [label="experience_years"];
+
+    teachers -- t_id;
+    teachers -- t_nm;
+    teachers -- t_em;
+    teachers -- t_dep;
+    teachers -- t_prof;
+    teachers -- t_spec;
+    teachers -- t_exp;
+
+    // courses attributes
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#1A5276",
+          penwidth=1, fontsize=8];
+    co_id  [label=<<u>id</u>>];
+    co_ttl [label="title"];
+    co_tid [label="teacher_id (FK)"];
+    co_pc  [label="program_code (FK)"];
+    co_lvl [label="level"];
+    co_typ [label="course_type"];
+    co_pub [label="publication_status"];
+
+    courses -- co_id;
+    courses -- co_ttl;
+    courses -- co_tid;
+    courses -- co_pc;
+    courses -- co_lvl;
+    courses -- co_typ;
+    courses -- co_pub;
+
+    // course_chapters attributes
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#1A5276",
+          penwidth=1, fontsize=8];
+    cc_id  [label=<<u>id</u>>];
+    cc_cid [label="course_id (FK)"];
+    cc_ttl [label="title"];
+    cc_pos [label="position"];
+
+    course_chapters -- cc_id;
+    course_chapters -- cc_cid;
+    course_chapters -- cc_ttl;
+    course_chapters -- cc_pos;
+
+    // course_topics attributes
+    node [shape=ellipse, style=filled, fillcolor="#D4E6F1", color="#1A5276",
+          penwidth=1, fontsize=8];
+    ct_id  [label=<<u>id</u>>];
+    ct_cid [label="chapter_id (FK)"];
+    ct_ttl [label="title"];
+    ct_pos [label="position"];
+
+    course_topics -- ct_id;
+    course_topics -- ct_cid;
+    course_topics -- ct_ttl;
+    course_topics -- ct_pos;
+
+    // assignments attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    an_id  [label=<<u>id</u>>];
+    an_tid [label="teacher_id (FK)"];
+    an_cid [label="course_id (FK)"];
+    an_tpd [label="topic_id (FK)"];
+    an_ttl [label="title"];
+    an_dd  [label="due_date"];
+
+    assignments -- an_id;
+    assignments -- an_tid;
+    assignments -- an_cid;
+    assignments -- an_tpd;
+    assignments -- an_ttl;
+    assignments -- an_dd;
+
+    // teacher_course_permissions attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tcp_tid [label=<<u>teacher_id (PK+FK)</u>>];
+    tcp_cid [label=<<u>course_id (PK+FK)</u>>];
+    tcp_gat [label="granted_at"];
+
+    teacher_course_permissions -- tcp_tid;
+    teacher_course_permissions -- tcp_cid;
+    teacher_course_permissions -- tcp_gat;
+
+    // teacher_program_permissions attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tpp_tid [label=<<u>teacher_id (PK+FK)</u>>];
+    tpp_pc  [label=<<u>program_code (PK+FK)</u>>];
+    tpp_aat [label="assigned_at"];
+
+    teacher_program_permissions -- tpp_tid;
+    teacher_program_permissions -- tpp_pc;
+    teacher_program_permissions -- tpp_aat;
+
+    // lesson_resources attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    lr_id  [label=<<u>id</u>>];
+    lr_cid [label="course_id (FK)"];
+    lr_vt  [label="video_title"];
+    lr_vp  [label="video_provider"];
+
+    lesson_resources -- lr_id;
+    lesson_resources -- lr_cid;
+    lesson_resources -- lr_vt;
+    lesson_resources -- lr_vp;
+
+    // topic_quizzes attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tq_id  [label=<<u>id</u>>];
+    tq_tid [label="topic_id (FK)"];
+    tq_ttl [label="title"];
+    tq_pct [label="passing_pct"];
+
+    topic_quizzes -- tq_id;
+    topic_quizzes -- tq_tid;
+    topic_quizzes -- tq_ttl;
+    topic_quizzes -- tq_pct;
+
+    // topic_quiz_questions attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    tqq_id  [label=<<u>id</u>>];
+    tqq_qid [label="quiz_id (FK)"];
+    tqq_prm [label="prompt"];
+    tqq_mrk [label="marks"];
+
+    topic_quiz_questions -- tqq_id;
+    topic_quiz_questions -- tqq_qid;
+    topic_quiz_questions -- tqq_prm;
+    topic_quiz_questions -- tqq_mrk;
+
+    // topic_resources attributes
+    node [shape=ellipse, style=filled, fillcolor="#FDEBD0", color="#D68910",
+          penwidth=1, fontsize=8];
+    res_id  [label=<<u>id</u>>];
+    res_tid [label="topic_id (FK)"];
+    res_typ [label="resource_type"];
+    res_ttl [label="title"];
+
+    topic_resources -- res_id;
+    topic_resources -- res_tid;
+    topic_resources -- res_typ;
+    topic_resources -- res_ttl;
+
+    // academic_programs attributes
+    node [shape=ellipse, style=filled, fillcolor="#D6EAF8", color="#2874A6",
+          penwidth=1, fontsize=8];
+    ap_cd [label=<<u>code</u>>];
+    ap_nm [label="name"];
+
+    academic_programs -- ap_cd;
+    academic_programs -- ap_nm;
+
+    // ── EDGES — 15 FK RELATIONSHIPS ─────────────────────────
+
+    // FK 02: assignments.course_id → courses.id
+    courses -- tr01 [label="1"]; tr01 -- assignments [label="N"];
+
+    // FK 03: assignments.teacher_id → teachers.id
+    teachers -- tr02 [label="1"]; tr02 -- assignments [label="N"];
+
+    // FK 04: assignments.topic_id → course_topics.id
+    course_topics -- tr03 [label="1"]; tr03 -- assignments [label="N"];
+
+    // FK 08: course_chapters.course_id → courses.id
+    courses -- tr04 [label="1"]; tr04 -- course_chapters [label="N"];
+
+    // FK 09: course_topics.chapter_id → course_chapters.id
+    course_chapters -- tr05 [label="1"]; tr05 -- course_topics [label="N"];
+
+    // FK 10: courses.teacher_id → teachers.id
+    teachers -- tr06 [label="1"]; tr06 -- courses [label="N"];
+
+    // FK 11: courses.program_code → academic_programs.code
+    academic_programs -- tr07 [label="1"]; tr07 -- courses [label="N"];
+
+    // FK 14: lesson_resources.course_id → courses.id
+    courses -- tr08 [label="1"]; tr08 -- lesson_resources [label="N"];
+
+    // FK 24: teacher_course_permissions.course_id → courses.id
+    courses -- tr09 [label="M"]; tr09 -- teacher_course_permissions [label="N"];
+
+    // FK 25: teacher_course_permissions.teacher_id → teachers.id
+    teachers -- tr10 [label="M"]; tr10 -- teacher_course_permissions [label="N"];
+
+    // FK 26: teacher_program_permissions.program_code → academic_programs.code
+    academic_programs -- tr11 [label="M"]; tr11 -- teacher_program_permissions [label="N"];
+
+    // FK 27: teacher_program_permissions.teacher_id → teachers.id
+    teachers -- tr12 [label="M"]; tr12 -- teacher_program_permissions [label="N"];
+
+    // FK 32: topic_quiz_questions.quiz_id → topic_quizzes.id
+    topic_quizzes -- tr13 [label="1"]; tr13 -- topic_quiz_questions [label="N"];
+
+    // FK 33: topic_quizzes.topic_id → course_topics.id
+    course_topics -- tr14 [label="1"]; tr14 -- topic_quizzes [label="N"];
+
+    // FK 34: topic_resources.topic_id → course_topics.id
+    course_topics -- tr15 [label="1"]; tr15 -- topic_resources [label="N"];
+}
