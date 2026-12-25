@@ -3,7 +3,7 @@ import os
 
 import streamlit as st
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
-from database.data import get_all_courses
+from database.data import get_featured_courses
 
 apply_custom_theme()
 render_sidebar_header()
@@ -28,12 +28,19 @@ MUTED = "#475569"
 PHOTO_PATH = "assets/images/payal_home.png"
 photo_exists = os.path.exists(PHOTO_PATH)
 
-if photo_exists:
-    with open(PHOTO_PATH, "rb") as _f:
+
+@st.cache_data(show_spinner=False)
+def _hero_photo_data_uri(path: str) -> str:
+    """Encode the static hero photo once; the file never changes per user."""
+    with open(path, "rb") as _f:
         _b64 = base64.b64encode(_f.read()).decode()
-    _ext = os.path.splitext(PHOTO_PATH)[1].lstrip(".").lower() or "png"
+    _ext = os.path.splitext(path)[1].lstrip(".").lower() or "png"
+    return f"data:image/{_ext};base64,{_b64}"
+
+
+if photo_exists:
     photo_img = (
-        f"<img src='data:image/{_ext};base64,{_b64}' alt='Portrait' "
+        f"<img src='{_hero_photo_data_uri(PHOTO_PATH)}' alt='Portrait' "
         "style='width:100%;height:100%;object-fit:cover;object-position:center 25%;'>"
     )
 else:
@@ -52,6 +59,8 @@ hero_right = f"""
 <style>
 @media (max-width: 640px) {{
     .hero-photo-wrap {{ width:150px !important; height:150px !important; }}
+    .hero-text {{ min-width: 0 !important; }}
+    .hero-container {{ padding: 30px 20px !important; }}
 }}
 </style>
 """
@@ -60,7 +69,7 @@ st.markdown(f"""
 <div class="hero-container" style="background:#ffffff;border:1px solid #e2e8f0;
     box-shadow:0 4px 20px rgba(15,23,42,0.05);display:flex;align-items:center;
     justify-content:space-between;gap:32px;flex-wrap:wrap;padding:44px 40px;">
-    <div style="flex:1;min-width:300px;">
+    <div class="hero-text" style="flex:1;min-width:300px;">
         <div style="margin-bottom:16px;">
             <span class="badge" style="background:#eff6ff;color:{ROYAL};border:1px solid #bfdbfe;">
                 ✨ AI-Powered Learning</span>
@@ -91,107 +100,7 @@ with col_signin:
         st.switch_page("views/login.py")
 
 # ============================================================
-# SECTION 2 — FEATURED LEARNING TRACKS (live data)
-# ============================================================
-st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
-st.markdown("<h3 style='color:#0f172a;font-weight:800;'>📚 Featured Learning Tracks</h3>", unsafe_allow_html=True)
-st.markdown(
-    f"<p style='color:{MUTED};font-size:0.95rem;margin-top:4px;margin-bottom:18px;'>"
-    "Explore structured courses designed to take you from fundamentals to AI mastery.</p>",
-    unsafe_allow_html=True,
-)
-courses = get_all_courses()
-
-if not courses:
-    st.info("Courses will appear here once published.")
-else:
-    rows = [courses[i:i + 3] for i in range(0, len(courses), 3)]
-    for row in rows:
-        n = len(row)
-        side = (3 - n) / 2 if n < 3 else 0
-        spec = ([side] if side else []) + [1] * n + ([side] if side else [])
-        c_cols = st.columns(spec)
-        offset = 1 if side else 0
-        for idx, course in enumerate(row):
-            with c_cols[offset + idx]:
-                st.markdown(f"""
-                <div class="learnai-card" style="min-height:260px;display:flex;flex-direction:column;justify-content:space-between;">
-                    <div>
-                        <div style="font-size:32px;margin-bottom:8px;">{course['icon']}</div>
-                        <div style="margin-bottom:8px;">
-                            <span class="badge badge-primary">{course['level']}</span>
-                            <span class="badge badge-warning" style="margin-left:4px;">{course['category']}</span>
-                        </div>
-                        <h4 style="font-size:1.1rem;margin-bottom:8px;color:{INK};font-weight:700;">{course['title']}</h4>
-                        <p style="color:{MUTED};font-size:0.88rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">
-                            {course['description']}
-                        </p>
-                    </div>
-                    <div style="margin-top:14px;font-size:0.85rem;color:{ROYAL};font-weight:700;">
-                        ⏱️ {course['duration']}
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-
-# ============================================================
-# SECTION 3 — AI-POWERED LEARNING TOOLS (7 existing features)
-# ============================================================
-st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
-st.markdown("<h3 style='color:#0f172a;font-weight:800;'>🤖 AI-Powered Learning Tools</h3>", unsafe_allow_html=True)
-st.markdown(
-    f"<p style='color:{MUTED};font-size:0.95rem;margin-top:4px;margin-bottom:18px;'>"
-    "A complete toolkit to learn, practise and verify your AI skills.</p>",
-    unsafe_allow_html=True,
-)
-features = [
-    ("🤖", "AI Tutor Assistant", "24/7 conversational help for concepts, code and explanations."),
-    ("🎙️", "Voice Tutor", "Speak your questions aloud or practice spoken English."),
-    ("🧑‍💻", "AI Code Reviewer", "Get instant static feedback on your code — safely reviewed, never executed."),
-    ("🧠", "Diagnostic Quizzes", "Adaptive quizzes that measure mastery and reveal weak areas."),
-    ("🏆", "Assignments & Leaderboard", "Practical assignments, XP rewards and peer rankings."),
-    ("📈", "Analytics & Progress", "Visual insights into your learning velocity and health."),
-    ("🎓", "Certificates & Honors", "SHA256-verified digital certificates on completion."),
-]
-rows = [features[i:i + 4] for i in range(0, len(features), 4)]
-for row in rows:
-    n = len(row)
-    side = (4 - n) / 2 if n < 4 else 0
-    spec = ([side] if side else []) + [1] * n + ([side] if side else [])
-    fcols = st.columns(spec)
-    offset = 1 if side else 0
-    for idx, (icon, title, desc) in enumerate(row):
-        with fcols[offset + idx]:
-            st.markdown(f"""
-            <div class="learnai-card" style="height:100%;min-height:150px;">
-                <div style="font-size:30px;margin-bottom:10px;">{icon}</div>
-                <h4 style="margin-bottom:8px;color:{INK};font-weight:700;">{title}</h4>
-                <p style="color:{MUTED};font-size:0.87rem;line-height:1.5;margin:0;">{desc}</p>
-            </div>
-            """, unsafe_allow_html=True)
-
-# ============================================================
-# SECTION 4 — HOW LEARNAI WORKS (3 steps)
-# ============================================================
-st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
-st.markdown("<h3 style='color:#0f172a;font-weight:800;'>🧭 How LearnAI Works</h3>", unsafe_allow_html=True)
-s1, s2, s3 = st.columns(3)
-steps = [
-    ("🔍", "01 — Diagnose", "Diagnostic quizzes and analytics pinpoint your strengths and knowledge gaps."),
-    ("📖", "02 — Learn", "Work through structured courses with examples, AI tutoring and hands-on practice."),
-    ("🏅", "03 — Master", "Assignments, question papers and certificates track and verify your progress."),
-]
-for col, (icon, title, desc) in zip((s1, s2, s3), steps):
-    with col:
-        st.markdown(f"""
-        <div class="learnai-card" style="text-align:center;height:100%;">
-            <div style="font-size:26px;margin-bottom:6px;">{icon}</div>
-            <div style="font-size:1.05rem;font-weight:800;color:{ROYAL};margin-bottom:8px;">{title}</div>
-            <p style="color:{MUTED};font-size:0.87rem;line-height:1.55;margin:0;">{desc}</p>
-        </div>
-        """, unsafe_allow_html=True)
-
-# ============================================================
-# SECTION 5 — BUILT FOR EVERY LEARNING ROLE (informational)
+# SECTION 2 — BUILT FOR EVERY LEARNING ROLE (informational)
 # ============================================================
 st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
 st.markdown("<h3 style='color:#0f172a;font-weight:800;'>👥 Built for Every Learning Role</h3>", unsafe_allow_html=True)
@@ -245,6 +154,106 @@ with st.expander("More options", expanded=False):
     with mc3:
         if st.button("🛡️ Admin Sign In", use_container_width=True, type="secondary", key="home_admin_signin"):
             st.switch_page("views/admin_login.py")
+
+# ============================================================
+# SECTION 3 — FEATURED LEARNING TRACKS (live data)
+# ============================================================
+st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
+st.markdown("<h3 style='color:#0f172a;font-weight:800;'>📚 Featured Learning Tracks</h3>", unsafe_allow_html=True)
+st.markdown(
+    f"<p style='color:{MUTED};font-size:0.95rem;margin-top:4px;margin-bottom:18px;'>"
+    "Explore structured courses designed to take you from fundamentals to AI mastery.</p>",
+    unsafe_allow_html=True,
+)
+courses = get_featured_courses()
+
+if not courses:
+    st.info("Courses will appear here once published.")
+else:
+    rows = [courses[i:i + 3] for i in range(0, len(courses), 3)]
+    for row in rows:
+        n = len(row)
+        side = (3 - n) / 2 if n < 3 else 0
+        spec = ([side] if side else []) + [1] * n + ([side] if side else [])
+        c_cols = st.columns(spec)
+        offset = 1 if side else 0
+        for idx, course in enumerate(row):
+            with c_cols[offset + idx]:
+                st.markdown(f"""
+                <div class="learnai-card" style="min-height:260px;display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <div style="font-size:32px;margin-bottom:8px;">{course['icon']}</div>
+                        <div style="margin-bottom:8px;">
+                            <span class="badge badge-primary">{course['level']}</span>
+                            <span class="badge badge-warning" style="margin-left:4px;">{course['category']}</span>
+                        </div>
+                        <h4 style="font-size:1.1rem;margin-bottom:8px;color:{INK};font-weight:700;">{course['title']}</h4>
+                        <p style="color:{MUTED};font-size:0.88rem;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">
+                            {course['description']}
+                        </p>
+                    </div>
+                    <div style="margin-top:14px;font-size:0.85rem;color:{ROYAL};font-weight:700;">
+                        ⏱️ {course['duration']}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+# ============================================================
+# SECTION 4 — AI-POWERED LEARNING TOOLS (7 existing features)
+# ============================================================
+st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
+st.markdown("<h3 style='color:#0f172a;font-weight:800;'>🤖 AI-Powered Learning Tools</h3>", unsafe_allow_html=True)
+st.markdown(
+    f"<p style='color:{MUTED};font-size:0.95rem;margin-top:4px;margin-bottom:18px;'>"
+    "A complete toolkit to learn, practise and verify your AI skills.</p>",
+    unsafe_allow_html=True,
+)
+features = [
+    ("🤖", "AI Tutor Assistant", "24/7 conversational help for concepts, code and explanations."),
+    ("🎙️", "Voice Tutor", "Speak your questions aloud or practice spoken English."),
+    ("🧑‍💻", "AI Code Reviewer", "Get instant static feedback on your code — safely reviewed, never executed."),
+    ("🧠", "Diagnostic Quizzes", "Adaptive quizzes that measure mastery and reveal weak areas."),
+    ("🏆", "Assignments & Leaderboard", "Practical assignments, XP rewards and peer rankings."),
+    ("📈", "Analytics & Progress", "Visual insights into your learning velocity and health."),
+    ("🎓", "Certificates & Honors", "SHA256-verified digital certificates on completion."),
+]
+rows = [features[i:i + 4] for i in range(0, len(features), 4)]
+for row in rows:
+    n = len(row)
+    side = (4 - n) / 2 if n < 4 else 0
+    spec = ([side] if side else []) + [1] * n + ([side] if side else [])
+    fcols = st.columns(spec)
+    offset = 1 if side else 0
+    for idx, (icon, title, desc) in enumerate(row):
+        with fcols[offset + idx]:
+            st.markdown(f"""
+            <div class="learnai-card" style="height:100%;min-height:150px;">
+                <div style="font-size:30px;margin-bottom:10px;">{icon}</div>
+                <h4 style="margin-bottom:8px;color:{INK};font-weight:700;">{title}</h4>
+                <p style="color:{MUTED};font-size:0.87rem;line-height:1.5;margin:0;">{desc}</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+# ============================================================
+# SECTION 5 — HOW LEARNAI WORKS (3 steps)
+# ============================================================
+st.markdown("<div style='height:30px;'></div>", unsafe_allow_html=True)
+st.markdown("<h3 style='color:#0f172a;font-weight:800;'>🧭 How LearnAI Works</h3>", unsafe_allow_html=True)
+s1, s2, s3 = st.columns(3)
+steps = [
+    ("🔍", "01 — Diagnose", "Diagnostic quizzes and analytics pinpoint your strengths and knowledge gaps."),
+    ("📖", "02 — Learn", "Work through structured courses with examples, AI tutoring and hands-on practice."),
+    ("🏅", "03 — Master", "Assignments, question papers and certificates track and verify your progress."),
+]
+for col, (icon, title, desc) in zip((s1, s2, s3), steps):
+    with col:
+        st.markdown(f"""
+        <div class="learnai-card" style="text-align:center;height:100%;">
+            <div style="font-size:26px;margin-bottom:6px;">{icon}</div>
+            <div style="font-size:1.05rem;font-weight:800;color:{ROYAL};margin-bottom:8px;">{title}</div>
+            <p style="color:{MUTED};font-size:0.87rem;line-height:1.55;margin:0;">{desc}</p>
+        </div>
+        """, unsafe_allow_html=True)
 
 # ============================================================
 # SECTION 6 — FOOTER

@@ -1,14 +1,16 @@
 import json
 import sqlite3
 import time
+from datetime import datetime
 from html import escape as _html_escape
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-import database.data as db
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
+from utils.formatting import fmt_marks
+import database.data as db
 
 
 st.set_page_config(
@@ -45,6 +47,8 @@ with heading:
     """, unsafe_allow_html=True)
 with logout_column:
     if st.button("Sign out", use_container_width=True):
+        st.session_state["_auth_bridge_clear"] = True
+        st.session_state.pop("auth_token", None)
         db.logout_admin(st.session_state)
         st.rerun()
 
@@ -59,6 +63,7 @@ section = st.radio(
         "Course Access",
         "Enrollments & Progress",
         "Submissions & Certificates",
+        "Final Examinations",
         "Reports & Analytics",
         "User Management",
     ],
@@ -789,6 +794,14 @@ if section == "Manage All Courses":
                                     "Resource title",
                                     value=selected_resource["title"],
                                 )
+                                edited_resource_category = st.selectbox(
+                                    "Resource category",
+                                    ["Notes", "Videos", "Examples", "Exercises"],
+                                    index=["Notes", "Videos", "Examples", "Exercises"].index(
+                                        (selected_resource.get("category") or "Notes").capitalize()
+                                    ) if selected_resource.get("category") else 0,
+                                    key=f"admin_resource_category_{selected_resource_id}",
+                                )
                                 edited_resource_url = (
                                     st.text_input(
                                         "HTTPS URL",
@@ -830,6 +843,7 @@ if section == "Manage All Courses":
                                         replacement_filename,
                                         replacement_mime_type,
                                         replacement_content,
+                                        edited_resource_category.lower(),
                                     )
                                 except (ValueError, PermissionError, sqlite3.Error) as error:
                                     st.error(str(error))
@@ -855,6 +869,11 @@ if section == "Manage All Courses":
                                 "Resource type",
                                 ["link", "video", "document", "reading"],
                                 key=f"admin_resource_type_{topic['id']}",
+                            )
+                            resource_category = st.selectbox(
+                                "Resource category",
+                                ["Notes", "Videos", "Examples", "Exercises"],
+                                key=f"admin_resource_category_add_{topic['id']}",
                             )
                             resource_title = st.text_input("Resource title")
                             resource_url = ""
@@ -893,6 +912,7 @@ if section == "Manage All Courses":
                                     filename,
                                     mime_type,
                                     upload_content,
+                                    resource_category.lower(),
                                 )
                             except (ValueError, PermissionError, sqlite3.Error) as error:
                                 st.error(str(error))
@@ -1147,6 +1167,14 @@ if section == "Enrollments & Progress":
             use_container_width=True,
             hide_index=True,
         )
+        from utils.admin_enrollments_pdf import build_enrollments_report_pdf
+        st.download_button(
+            "⬇️ Download Enrollments & Progress Report (PDF)",
+            data=build_enrollments_report_pdf(enrollments),
+            file_name=f"LearnAI_Enrollments_Progress_{datetime.now().strftime('%Y%m%d')}.pdf",
+            mime="application/pdf",
+            type="secondary",
+        )
     else:
         st.info("No student enrollments have been recorded.")
 
@@ -1224,6 +1252,70 @@ if section == "Submissions & Certificates":
             )
         else:
             st.info("No certificates have been issued.")
+
+if section == "Final Examinations":
+    st.subheader("Final Examination overview")
+    st.caption(
+        "Course-wise papers, submissions, approval status and examination "
+        "monitoring audit counts."
+    )
+    try:
+        exam_overview = db.get_admin_final_exam_overview(admin_session)
+    except (PermissionError, sqlite3.Error) as error:
+        st.error(f"Unable to load Final Examination overview: {error}")
+        exam_overview = {"papers": [], "submissions": [], "proctoring_counts": {}}
+
+    if exam_overview["papers"]:
+        st.markdown("#### Papers")
+        st.dataframe(
+            [{
+                "Paper": p["id"],
+                "Course": p["course_title"],
+                "Title": p["title"],
+                "Status": p["status"],
+                "Marks": p["total_marks"],
+                "Duration": p["duration_minutes"],
+                "Source": p["generated_by"],
+            } for p in exam_overview["papers"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No Final Examination papers are recorded.")
+
+    st.markdown("#### Submissions")
+    if exam_overview["submissions"]:
+        st.dataframe(
+            [{
+                "Submission": s["id"],
+                "Paper": s["paper_id"],
+                "Student": s["student_name"],
+                "Attempt": s["attempt_no"],
+                "Status": s["status"],
+                "Marks": (
+                    f"{fmt_marks(s['total_awarded'])}/{fmt_marks(s['total_max'])}"
+                    if s["total_awarded"] is not None else "—"
+                ),
+                "Percentage": fmt_marks(s["percentage"]),
+                "Result": s["result"],
+            } for s in exam_overview["submissions"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No Final Examination submissions are recorded.")
+
+    st.markdown("#### Monitoring audit")
+    counts = exam_overview["proctoring_counts"]
+    if counts:
+        st.dataframe(
+            [{"Event": name, "Count": count}
+             for name, count in sorted(counts.items())],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No monitoring events are recorded.")
 
 if section == "Reports & Analytics":
     st.subheader("Course and assignment analytics")

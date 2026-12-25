@@ -3,10 +3,11 @@ import os
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from utils.config import get_config_value
 from database.lesson_content import LESSON_CONTENT
 
@@ -17,6 +18,8 @@ _configured_db_path = get_config_value("LEARNAI_DB_PATH").strip()
 DB_PATH = os.path.abspath(
     _configured_db_path or os.path.join(BASE_DIR, "learning_platform.db")
 )
+_SCHEMA_READY_PATHS: set[str] = set()
+logger = logging.getLogger(__name__)
 
 ACADEMIC_PROGRAMS = ("MCA", "MBA", "BCA", "BBA", "BCom", "BA", "BSc")
 LEARNER_CATEGORIES = (
@@ -66,13 +69,14 @@ def _write_module_progress(completed_ids: list[int], awarded_ids: set[int]) -> s
     return json.dumps(stored_values)
 
 
-def _calculate_course_progress(
+def _course_progress_detail(
     cursor,
     student_id: int,
     course_id: int,
     modules: list[dict],
     completed_module_ids: list[int],
-) -> int:
+) -> dict:
+    """Single-query progress breakdown for modules AND academic topics."""
     cursor.execute("""
         SELECT COUNT(t.id),
                COALESCE(SUM(CASE WHEN progress.completed = 1 THEN 1 ELSE 0 END), 0)
@@ -89,7 +93,25 @@ def _calculate_course_progress(
     )
     total_units = len(module_ids) + topic_total
     completed_units = completed_module_count + completed_topic_count
-    return round(completed_units * 100 / total_units) if total_units else 0
+    return {
+        "progress_pct": round(completed_units * 100 / total_units) if total_units else 0,
+        "topic_total": topic_total,
+        "topic_completed": completed_topic_count,
+        "module_total": len(module_ids),
+        "module_completed": completed_module_count,
+    }
+
+
+def _calculate_course_progress(
+    cursor,
+    student_id: int,
+    course_id: int,
+    modules: list[dict],
+    completed_module_ids: list[int],
+) -> int:
+    return _course_progress_detail(
+        cursor, student_id, course_id, modules, completed_module_ids
+    )["progress_pct"]
 
 
 def _iter_enrollment_progress(cursor, course_ids=None):
@@ -721,6 +743,8 @@ def _apply_academic_schema_migrations(cursor):
             status TEXT NOT NULL DEFAULT 'draft'
                 CHECK (status IN ('draft', 'approved', 'published', 'retired')),
             total_marks INTEGER NOT NULL DEFAULT 70 CHECK (total_marks >= 0),
+            duration_minutes INTEGER NOT NULL DEFAULT 180
+                CHECK (duration_minutes > 0),
             generated_by TEXT NOT NULL DEFAULT 'manual'
                 CHECK (generated_by IN ('manual', 'gemini')),
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -764,6 +788,164 @@ def _apply_academic_schema_migrations(cursor):
             failed_at REAL NOT NULL,
             PRIMARY KEY (course_id, kind)
         )
+    """)
+
+    # Final Exam attempts (additive only). Results stay hidden until a
+    # teacher approves the evaluated submission. attempt_no supports
+    # teacher-authorized retakes; every attempt is a separate preserved row.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL,
+            student_id INTEGER NOT NULL,
+            attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
+            status TEXT NOT NULL DEFAULT 'submitted'
+                CHECK (status IN ('submitted', 'evaluated', 'approved')),
+            total_awarded REAL,
+            total_max REAL,
+            percentage REAL,
+            result TEXT
+                CHECK (result IS NULL OR result IN ('PASS', 'FAIL')),
+            feedback TEXT,
+            eval_model TEXT,
+            eval_error TEXT,
+            submitted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            evaluated_at TIMESTAMP,
+            approved_at TIMESTAMP,
+            approved_by INTEGER,
+            FOREIGN KEY (paper_id) REFERENCES exam_papers(id),
+            FOREIGN KEY (student_id) REFERENCES students(id),
+            FOREIGN KEY (approved_by) REFERENCES teachers(id),
+            UNIQUE(paper_id, student_id, attempt_no)
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_exam_submissions_paper
+        ON exam_submissions(paper_id, status, id)
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_exam_submissions_student
+        ON exam_submissions(student_id, status, id)
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_submission_answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            question_id INTEGER NOT NULL,
+            student_answer TEXT NOT NULL DEFAULT '',
+            awarded_marks REAL,
+            teacher_note TEXT,
+            ai_suggested_marks REAL,
+            eval_status TEXT,
+            eval_confidence TEXT,
+            eval_detail TEXT,
+            FOREIGN KEY (submission_id) REFERENCES exam_submissions(id) ON DELETE CASCADE,
+            FOREIGN KEY (question_id) REFERENCES exam_questions(id),
+            UNIQUE(submission_id, question_id)
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_exam_answers_submission
+        ON exam_submission_answers(submission_id, question_id)
+    """)
+
+    # Teacher-authorized Final Exam retakes. At most one unconsumed
+    # authorization may exist per student+paper (partial unique index).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_retake_authorizations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL,
+            student_id INTEGER NOT NULL,
+            submission_id INTEGER NOT NULL,
+            authorized_by INTEGER NOT NULL,
+            authorized_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            consumed_submission_id INTEGER,
+            FOREIGN KEY (paper_id) REFERENCES exam_papers(id),
+            FOREIGN KEY (student_id) REFERENCES students(id),
+            FOREIGN KEY (submission_id) REFERENCES exam_submissions(id),
+            FOREIGN KEY (authorized_by) REFERENCES teachers(id),
+            FOREIGN KEY (consumed_submission_id)
+                REFERENCES exam_submissions(id)
+        )
+    """)
+    cursor.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_retake_active
+        ON exam_retake_authorizations(paper_id, student_id)
+        WHERE consumed_submission_id IS NULL
+    """)
+
+    cursor.execute("PRAGMA table_info(exam_papers)")
+    _paper_cols = {column[1] for column in cursor.fetchall()}
+    if "duration_minutes" not in _paper_cols:
+        cursor.execute(
+            "ALTER TABLE exam_papers ADD COLUMN duration_minutes "
+            "INTEGER NOT NULL DEFAULT 180 CHECK (duration_minutes > 0)")
+
+    # Timed exam sessions: one draft per student+paper+attempt. The draft
+    # row owns started_at/deadline so a page refresh never resets the timer,
+    # and autosaved answers survive browser closure. A draft is consumed by
+    # submit_exam_attempt (submitted_submission_id) and never overwritten
+    # across attempts.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_attempt_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id INTEGER NOT NULL,
+            student_id INTEGER NOT NULL,
+            attempt_no INTEGER NOT NULL CHECK (attempt_no >= 1),
+            started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            deadline TIMESTAMP NOT NULL,
+            submitted_submission_id INTEGER,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paper_id) REFERENCES exam_papers(id),
+            FOREIGN KEY (student_id) REFERENCES students(id),
+            FOREIGN KEY (submitted_submission_id)
+                REFERENCES exam_submissions(id),
+            UNIQUE(paper_id, student_id, attempt_no)
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_draft_answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            draft_id INTEGER NOT NULL,
+            question_id INTEGER NOT NULL,
+            answer_text TEXT NOT NULL DEFAULT '',
+            marked_for_review INTEGER NOT NULL DEFAULT 0
+                CHECK (marked_for_review IN (0, 1)),
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (draft_id) REFERENCES exam_attempt_drafts(id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (question_id) REFERENCES exam_questions(id),
+            UNIQUE(draft_id, question_id)
+        )
+    """)
+
+    # Exam proctoring signals (additive only): browser-reported session events
+    # for teacher review. Events are evidence, never automatic penalties.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS exam_proctoring_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            paper_id INTEGER NOT NULL,
+            submission_id INTEGER,
+            event_type TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (student_id) REFERENCES students(id),
+            FOREIGN KEY (paper_id) REFERENCES exam_papers(id),
+            FOREIGN KEY (submission_id) REFERENCES exam_submissions(id)
+        )
+    """)
+    cursor.execute("PRAGMA table_info(exam_proctoring_events)")
+    _proc_cols = {column[1] for column in cursor.fetchall()}
+    if "submission_id" not in _proc_cols:
+        cursor.execute(
+            "ALTER TABLE exam_proctoring_events "
+            "ADD COLUMN submission_id INTEGER "
+            "REFERENCES exam_submissions(id)")
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_exam_proctoring_lookup
+        ON exam_proctoring_events(paper_id, student_id, id)
     """)
 
     # Phase 5: AI assignment evaluation (additive only)
@@ -814,8 +996,97 @@ def _apply_academic_schema_migrations(cursor):
     """)
 
 
+def _migrate_exam_submissions_attempts(conn: sqlite3.Connection) -> None:
+    """Rebuild exam_submissions to support numbered retake attempts.
+
+    Existing databases created before retakes have UNIQUE(paper_id,
+    student_id) and no attempt_no column. SQLite cannot alter a UNIQUE
+    constraint in place, so the table is rebuilt preserving every row
+    (each becomes attempt_no = 1) and every child row. Runs with foreign
+    keys disabled so the DROP cannot cascade into exam_submission_answers;
+    foreign_key_check verifies integrity before commit.
+    """
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(exam_submissions)")
+    columns = {row[1] for row in cursor.fetchall()}
+    if not columns or "attempt_no" in columns:
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            CREATE TABLE exam_submissions_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id INTEGER NOT NULL,
+                student_id INTEGER NOT NULL,
+                attempt_no INTEGER NOT NULL DEFAULT 1
+                    CHECK (attempt_no >= 1),
+                status TEXT NOT NULL DEFAULT 'submitted'
+                    CHECK (status IN ('submitted', 'evaluated', 'approved')),
+                total_awarded REAL,
+                total_max REAL,
+                percentage REAL,
+                result TEXT
+                    CHECK (result IS NULL OR result IN ('PASS', 'FAIL')),
+                feedback TEXT,
+                eval_model TEXT,
+                eval_error TEXT,
+                submitted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                evaluated_at TIMESTAMP,
+                approved_at TIMESTAMP,
+                approved_by INTEGER,
+                FOREIGN KEY (paper_id) REFERENCES exam_papers(id),
+                FOREIGN KEY (student_id) REFERENCES students(id),
+                FOREIGN KEY (approved_by) REFERENCES teachers(id),
+                UNIQUE(paper_id, student_id, attempt_no)
+            )
+        """)
+        cursor.execute("""
+            INSERT INTO exam_submissions_new (
+                id, paper_id, student_id, attempt_no, status,
+                total_awarded, total_max, percentage, result, feedback,
+                eval_model, eval_error, submitted_at, evaluated_at,
+                approved_at, approved_by
+            )
+            SELECT id, paper_id, student_id, 1, status,
+                   total_awarded, total_max, percentage, result, feedback,
+                   eval_model, eval_error, submitted_at, evaluated_at,
+                   approved_at, approved_by
+            FROM exam_submissions
+        """)
+        cursor.execute("DROP TABLE exam_submissions")
+        cursor.execute(
+            "ALTER TABLE exam_submissions_new RENAME TO exam_submissions")
+        cursor.execute("""
+            CREATE INDEX idx_exam_submissions_paper
+            ON exam_submissions(paper_id, status, id)
+        """)
+        cursor.execute("""
+            CREATE INDEX idx_exam_submissions_student
+            ON exam_submissions(student_id, status, id)
+        """)
+        cursor.execute("""
+            INSERT OR REPLACE INTO sqlite_sequence (name, seq)
+            SELECT 'exam_submissions', COALESCE(MAX(id), 0)
+            FROM exam_submissions
+        """)
+        violations = conn.execute(
+            "PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise sqlite3.IntegrityError(
+                f"exam_submissions migration left {len(violations)} "
+                "foreign-key violations")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
 def migrate_academic_schema(conn: sqlite3.Connection) -> None:
     """Apply academic schema migrations atomically without seeding legacy records."""
+    _migrate_exam_submissions_attempts(conn)
     owns_transaction = not conn.in_transaction
     try:
         if owns_transaction:
@@ -830,7 +1101,9 @@ def migrate_academic_schema(conn: sqlite3.Connection) -> None:
 
 
 def create_tables():
-    """Initializes and migrates the database tables."""
+    """Run schema migrations every call; demo seeding runs once per DB path."""
+    db_key = os.path.abspath(DB_PATH)
+    should_seed = db_key not in _SCHEMA_READY_PATHS
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -1120,6 +1393,24 @@ def create_tables():
         )
     """)
 
+    # 13b. Separate teacher approval required before certificate issuance.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS certificate_approvals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            course_id INTEGER NOT NULL,
+            exam_submission_id INTEGER NOT NULL,
+            approved_by_teacher_id INTEGER NOT NULL,
+            approval_note TEXT NOT NULL DEFAULT '',
+            approved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(student_id, course_id),
+            FOREIGN KEY (student_id) REFERENCES students(id),
+            FOREIGN KEY (course_id) REFERENCES courses(id),
+            FOREIGN KEY (exam_submission_id) REFERENCES exam_submissions(id),
+            FOREIGN KEY (approved_by_teacher_id) REFERENCES teachers(id)
+        )
+    """)
+
     # 14. Student Notifications table (additive — no existing tables altered)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS notifications (
@@ -1205,21 +1496,36 @@ def create_tables():
         )
     """)
 
+    # 17b. Email delivery observability log (additive)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS email_delivery_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recipient TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            email_kind TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 1,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     migrate_academic_schema(conn)
     conn.commit()
 
-    # Ensure all courses are populated and dummy student data seeded
-    seed_default_courses(cursor)
-    seed_lesson_resources(cursor)
-    seed_demo_student(cursor)
-    seed_dummy_student_data(cursor)
-    seed_default_parent(cursor)
-    seed_default_teacher_and_assignments(cursor)
-    seed_default_badges(cursor)
-    seed_default_certificates(cursor)
+    if should_seed:
+        # Ensure all courses are populated and dummy student data seeded
+        seed_default_courses(cursor)
+        seed_lesson_resources(cursor)
+        seed_demo_student(cursor)
+        seed_dummy_student_data(cursor)
+        seed_default_parent(cursor)
+        seed_default_teacher_and_assignments(cursor)
+        seed_default_badges(cursor)
+        seed_default_certificates(cursor)
     conn.commit()
 
     conn.close()
+    _SCHEMA_READY_PATHS.add(db_key)
 
 
 def seed_demo_student(cursor):
@@ -1664,15 +1970,12 @@ def register_student(
                   OR (
                       c.course_type = 'academic'
                       AND c.program_code = ?
-                      AND c.academic_year = ?
-                      AND c.semester_or_year = ?
+                      AND c.program_code NOT IN ('BSc', 'BA')
                   )
               )
             ORDER BY c.id LIMIT 1
         """, (
             academic_details[1] if academic_details else None,
-            academic_details[2] if academic_details else None,
-            academic_details[3] if academic_details else None,
         ))
         first_course = cursor.fetchone()
         if first_course:
@@ -2391,7 +2694,8 @@ def get_admin_course_outline(admin_session: dict, course_id: int) -> list[dict]:
                         "id": row[0], "type": row[1], "title": row[2],
                         "url": row[3], "filename": row[4], "mime_type": row[5],
                         "content_text": (
-                            row[6].decode("utf-8", errors="replace")
+                            (row[6].decode("utf-8", errors="replace")
+                             if isinstance(row[6], (bytes, bytearray)) else row[6])
                             if row[1] == "reading" and row[6] else ""
                         ),
                     } for row in resources],
@@ -2802,6 +3106,7 @@ def save_admin_topic_resource(
     original_filename: str | None = None,
     mime_type: str | None = None,
     content: bytes | None = None,
+    category: str | None = None,
 ) -> int:
     _require_admin_session(admin_session)
     resource_type = (resource_type or "").strip().lower()
@@ -2809,6 +3114,10 @@ def save_admin_topic_resource(
     clean_url = (url or "").strip() or None
     filename = (original_filename or "").strip() or None
     clean_mime = (mime_type or "").strip().lower() or None
+    valid_categories = {"notes", "videos", "examples", "exercises"}
+    clean_category = (category or "").strip().lower()
+    if clean_category and clean_category not in valid_categories:
+        raise ValueError("Category must be one of: Notes, Videos, Examples, Exercises.")
     if resource_type not in {"link", "video", "document", "reading"} or not clean_title:
         raise ValueError("Choose a supported resource type and enter its title.")
     if resource_type in {"link", "video"}:
@@ -2840,11 +3149,18 @@ def save_admin_topic_resource(
         if not row:
             raise ValueError("The topic does not exist.")
         _require_admin_course(cursor, admin_session, row[0])
-        cursor.execute("""
-            INSERT INTO topic_resources (
-                topic_id, resource_type, title, url, original_filename, mime_type, content
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (topic_id, resource_type, clean_title, clean_url, filename, clean_mime, content))
+        try:
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, url, original_filename, mime_type, content, category
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (topic_id, resource_type, clean_title, clean_url, filename, clean_mime, content, clean_category or None))
+        except sqlite3.OperationalError:
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, url, original_filename, mime_type, content
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (topic_id, resource_type, clean_title, clean_url, filename, clean_mime, content))
         resource_id = cursor.lastrowid
         conn.commit()
         return resource_id
@@ -2888,24 +3204,41 @@ def update_admin_topic_resource(
     original_filename: str | None = None,
     mime_type: str | None = None,
     content: bytes | None = None,
+    category: str | None = None,
 ) -> None:
     _require_admin_session(admin_session)
     clean_title = (title or "").strip()
     if not clean_title:
         raise ValueError("Resource title is required.")
     clean_url = (url or "").strip() or None
+    valid_categories = {"notes", "videos", "examples", "exercises"}
+    clean_category = (category or "").strip().lower()
+    if clean_category and clean_category not in valid_categories:
+        raise ValueError("Category must be one of: Notes, Videos, Examples, Exercises.")
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        row = cursor.execute("""
-            SELECT resource.topic_id, resource.resource_type, ch.course_id,
-                   resource.original_filename, resource.mime_type, resource.content
-            FROM topic_resources resource
-            JOIN course_topics topic ON topic.id = resource.topic_id
-            JOIN course_chapters ch ON ch.id = topic.chapter_id
-            WHERE resource.id = ?
-        """, (resource_id,)).fetchone()
+        try:
+            row = cursor.execute("""
+                SELECT resource.topic_id, resource.resource_type, ch.course_id,
+                       resource.original_filename, resource.mime_type, resource.content,
+                       resource.category
+                FROM topic_resources resource
+                JOIN course_topics topic ON topic.id = resource.topic_id
+                JOIN course_chapters ch ON ch.id = topic.chapter_id
+                WHERE resource.id = ?
+            """, (resource_id,)).fetchone()
+        except sqlite3.OperationalError:
+            row = cursor.execute("""
+                SELECT resource.topic_id, resource.resource_type, ch.course_id,
+                       resource.original_filename, resource.mime_type, resource.content,
+                       NULL AS category
+                FROM topic_resources resource
+                JOIN course_topics topic ON topic.id = resource.topic_id
+                JOIN course_chapters ch ON ch.id = topic.chapter_id
+                WHERE resource.id = ?
+            """, (resource_id,)).fetchone()
         if not row:
             raise ValueError("The learning resource does not exist.")
         _require_admin_course(cursor, admin_session, row[2])
@@ -2929,11 +3262,21 @@ def update_admin_topic_resource(
             clean_mime = "text/plain"
         elif content is not None:
             raise ValueError("Link resources cannot include file data.")
-        cursor.execute("""
-            UPDATE topic_resources
-            SET title = ?, url = ?, original_filename = ?, mime_type = ?, content = ?
-            WHERE id = ?
-        """, (clean_title, clean_url, filename, clean_mime, stored_content, resource_id))
+        final_category = clean_category or row[6]
+        try:
+            cursor.execute("""
+                UPDATE topic_resources
+                SET title = ?, url = ?, original_filename = ?, mime_type = ?, content = ?,
+                    category = ?
+                WHERE id = ?
+            """, (clean_title, clean_url, filename, clean_mime, stored_content,
+                  final_category or None, resource_id))
+        except sqlite3.OperationalError:
+            cursor.execute("""
+                UPDATE topic_resources
+                SET title = ?, url = ?, original_filename = ?, mime_type = ?, content = ?
+                WHERE id = ?
+            """, (clean_title, clean_url, filename, clean_mime, stored_content, resource_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -3090,6 +3433,321 @@ def set_admin_topic_quiz_active(
             (int(is_active), topic_id),
         )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _clean_library_topic_title(title: object, course_title: str) -> str:
+    clean = re.sub(r"\s+", " ", str(title or "")).strip().rstrip(".")
+    course_clean = re.sub(r"\s+", " ", str(course_title or "")).strip()
+    if course_clean and clean.casefold().startswith(course_clean.casefold()):
+        clean = clean[len(course_clean):].strip(" :-–—")
+    if not clean:
+        clean = str(title or "").strip()
+    lowered = clean.casefold()
+    if lowered.endswith(" concepts"):
+        return "Core concepts"
+    if lowered.endswith(" practice"):
+        return "Guided practice"
+    if lowered == "review checkpoint":
+        return "Review checkpoint"
+    return clean[:1].upper() + clean[1:] if clean else clean
+
+
+def _outline_from_course_modules(modules_json: str, course_title: str) -> list[dict]:
+    try:
+        modules = json.loads(modules_json or "[]")
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError("Course module outline is invalid.") from error
+    if not isinstance(modules, list) or not modules:
+        raise ValueError("Course has no module outline to populate.")
+    chapters = []
+    for module in modules:
+        if not isinstance(module, dict):
+            raise ValueError("Each module must be a structured object.")
+        chapter_title = str(module.get("title", "")).strip()
+        raw_topics = module.get("topics")
+        if not chapter_title or not isinstance(raw_topics, list) or not raw_topics:
+            raise ValueError("Each module needs a title and at least one topic.")
+        topics = []
+        for raw_topic in raw_topics:
+            if isinstance(raw_topic, dict):
+                topic = dict(raw_topic)
+                topic["title"] = _clean_library_topic_title(
+                    raw_topic.get("title", ""), course_title
+                )
+            else:
+                topic = {
+                    "title": _clean_library_topic_title(raw_topic, course_title),
+                    "description": _clean_library_topic_title(raw_topic, course_title),
+                }
+            if not str(topic.get("title", "")).strip():
+                raise ValueError("Each module topic needs a title.")
+            topics.append(topic)
+        chapters.append({
+            "title": chapter_title,
+            "description": chapter_title,
+            "topics": topics,
+        })
+    return chapters
+
+
+def _population_outline_chapters(outline: object) -> list[dict]:
+    if isinstance(outline, dict):
+        chapters = outline.get("chapters")
+    else:
+        chapters = outline
+    if not isinstance(chapters, list) or not chapters:
+        raise ValueError("Content outline must contain at least one chapter.")
+    return chapters
+
+
+def _insert_population_topic_extras(cursor, topic_id: int, topic: dict, topic_title: str) -> tuple[int, bool]:
+    resource_count = 0
+    quiz_created = False
+    materials = topic.get("learning_materials", [])
+    if not isinstance(materials, list):
+        raise ValueError("Topic learning materials must be a list.")
+    for material in materials:
+        material_title = str(
+            material.get("title", "") if isinstance(material, dict) else material
+        ).strip()
+        material_content = str(
+            material.get("content", "") if isinstance(material, dict) else material
+        ).strip()
+        if material_title and material_content:
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, mime_type, content
+                ) VALUES (?, 'reading', ?, 'text/plain', ?)
+            """, (topic_id, material_title, material_content.encode("utf-8")))
+            resource_count += 1
+    suggestions = topic.get("youtube_search_suggestions", [])
+    if not isinstance(suggestions, list):
+        raise ValueError("Video search suggestions must be a list.")
+    for suggestion in suggestions:
+        query = str(suggestion).strip()
+        if query:
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, mime_type, content
+                ) VALUES (?, 'reading', ?, 'text/plain', ?)
+            """, (
+                topic_id, f"YouTube search suggestion: {query}",
+                f"Search YouTube for: {query}".encode("utf-8"),
+            ))
+            resource_count += 1
+    extra_resources = topic.get("resources", [])
+    if not isinstance(extra_resources, list):
+        raise ValueError("Topic resources must be a list.")
+    for resource in extra_resources:
+        if not isinstance(resource, dict):
+            raise ValueError("Each topic resource must be a structured object.")
+        resource_type = str(
+            resource.get("type") or resource.get("resource_type") or ""
+        ).strip().lower()
+        resource_title = str(resource.get("title", "")).strip()
+        if resource_type not in {"link", "video", "reading"} or not resource_title:
+            raise ValueError(
+                "Bulk topic resources must be link, video, or reading with a title."
+            )
+        if resource_type in {"link", "video"}:
+            url = str(resource.get("url", "")).strip()
+            if (
+                not url.startswith("https://")
+                or resource.get("content")
+                or resource.get("content_text")
+            ):
+                raise ValueError("Learning links must use HTTPS and cannot include text content.")
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, url, mime_type
+                ) VALUES (?, ?, ?, ?, NULL)
+            """, (topic_id, resource_type, resource_title, url))
+        else:
+            content_value = resource.get("content_text", resource.get("content", ""))
+            if isinstance(content_value, bytes):
+                content_bytes = content_value
+            else:
+                content_bytes = str(content_value).encode("utf-8")
+            if not content_bytes:
+                raise ValueError("Reading resources need text content.")
+            if len(content_bytes) > 1024 * 1024:
+                raise ValueError("Reading material must be 1 MB or smaller.")
+            cursor.execute("""
+                INSERT INTO topic_resources (
+                    topic_id, resource_type, title, mime_type, content
+                ) VALUES (?, 'reading', ?, 'text/plain', ?)
+            """, (topic_id, resource_title, content_bytes))
+        resource_count += 1
+    questions = topic.get("quiz_questions", [])
+    if questions:
+        if not isinstance(questions, list) or not questions:
+            raise ValueError("Topic quiz questions must be a non-empty list.")
+        normalized_questions = []
+        for question in questions:
+            if not isinstance(question, dict):
+                raise ValueError("Each quiz question must be a structured object.")
+            prompt = str(question.get("prompt", "")).strip()
+            options = question.get("options")
+            if isinstance(options, dict):
+                options = [
+                    {"id": str(key), "text": str(value).strip()}
+                    for key, value in options.items()
+                ]
+            if not isinstance(options, list) or len(options) < 2:
+                raise ValueError("Each quiz question needs at least two options.")
+            clean_options = []
+            option_ids = set()
+            for option in options:
+                if not isinstance(option, dict):
+                    raise ValueError("Quiz options must include IDs and text.")
+                option_id = str(option.get("id", "")).strip()
+                option_text = str(option.get("text", "")).strip()
+                if not option_id or not option_text or option_id in option_ids:
+                    raise ValueError("Generated quiz options are invalid.")
+                option_ids.add(option_id)
+                clean_options.append({"id": option_id, "text": option_text})
+            correct = str(question.get("correct_answer", "")).strip()
+            marks = question.get("marks", 1)
+            if (
+                not prompt or correct not in option_ids
+                or type(marks) is not int or marks < 1
+            ):
+                raise ValueError("Generated quiz question has an invalid answer or score.")
+            normalized_questions.append((
+                prompt, json.dumps(clean_options, ensure_ascii=False), correct,
+                str(question.get("explanation", "")).strip(), marks,
+            ))
+        passing_pct = _validate_percentage(
+            topic.get("quiz_passing_pct", 70), "quiz passing"
+        )
+        time_limit = topic.get("quiz_time_limit_minutes")
+        if time_limit is not None and (
+            type(time_limit) is not int or time_limit < 1
+        ):
+            raise ValueError("Time limit must be a positive number of minutes.")
+        quiz_title = str(topic.get("quiz_title", "")).strip() or f"{topic_title} Quiz"
+        cursor.execute("""
+            INSERT INTO topic_quizzes (topic_id, title, passing_pct, time_limit_minutes)
+            VALUES (?, ?, ?, ?)
+        """, (topic_id, quiz_title, passing_pct, time_limit))
+        quiz_id = cursor.lastrowid
+        cursor.executemany("""
+            INSERT INTO topic_quiz_questions (
+                quiz_id, prompt, options_json, correct_answer,
+                explanation, marks, position
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (quiz_id, *question, position)
+            for position, question in enumerate(normalized_questions)
+        ])
+        quiz_created = True
+    return resource_count, quiz_created
+
+
+def populate_admin_course_content(
+    admin_session: dict,
+    course_id: int,
+    outline: object = None,
+    clear_modules_json: bool = True,
+) -> dict:
+    """Populate a draft academic course outline atomically as an administrator."""
+    _require_admin_session(admin_session)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        course = cursor.execute("""
+            SELECT title, learning_objectives, modules_json, course_type,
+                   publication_status, is_active
+            FROM courses WHERE id = ?
+        """, (course_id,)).fetchone()
+        if not course:
+            raise ValueError("The course does not exist.")
+        if course[3] != "academic":
+            raise ValueError("Structured population is available only for academic courses.")
+        if course[4] != "draft" or course[5]:
+            raise ValueError("Only inactive draft academic courses can be populated.")
+        for table_name in (
+            "enrollments", "certificates", "course_chapters", "lesson_resources"
+        ):
+            if cursor.execute(
+                f"SELECT 1 FROM {table_name} WHERE course_id = ? LIMIT 1",
+                (course_id,),
+            ).fetchone():
+                raise ValueError(
+                    "This course already has learning history or content; "
+                    "use admin content management instead of bulk population."
+                )
+        if outline is None:
+            chapters = _outline_from_course_modules(course[2], course[0])
+        else:
+            chapters = _population_outline_chapters(outline)
+        topic_total = 0
+        resource_total = 0
+        quiz_total = 0
+        for chapter_position, chapter in enumerate(chapters):
+            if not isinstance(chapter, dict):
+                raise ValueError("Each chapter must be a structured object.")
+            chapter_title = str(chapter.get("title", "")).strip()
+            topics = chapter.get("topics")
+            if not chapter_title or not isinstance(topics, list) or not topics:
+                raise ValueError("Each chapter needs a title and at least one topic.")
+            cursor.execute("""
+                INSERT INTO course_chapters (
+                    course_id, title, description, learning_objectives, position
+                ) VALUES (?, ?, ?, ?, ?)
+            """, (
+                course_id, chapter_title,
+                str(chapter.get("description", "")).strip(),
+                str(chapter.get("learning_objectives", "")).strip(),
+                chapter_position,
+            ))
+            chapter_id = cursor.lastrowid
+            for topic_position, topic in enumerate(topics):
+                if not isinstance(topic, dict):
+                    raise ValueError("Each topic must be a structured object.")
+                topic_title = str(topic.get("title", "")).strip()
+                if not topic_title:
+                    raise ValueError("Each topic needs a title.")
+                cursor.execute("""
+                    INSERT INTO course_topics (
+                        chapter_id, title, description, learning_objectives, notes,
+                        important_concepts, position
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    chapter_id, topic_title,
+                    str(topic.get("description", "")).strip(),
+                    str(topic.get("learning_objectives", "")).strip(),
+                    str(topic.get("notes", "")).strip(),
+                    str(topic.get("important_concepts", "")).strip(),
+                    topic_position,
+                ))
+                topic_id = cursor.lastrowid
+                added_resources, quiz_created = _insert_population_topic_extras(
+                    cursor, topic_id, topic, topic_title
+                )
+                resource_total += added_resources
+                quiz_total += int(quiz_created)
+                topic_total += 1
+        if clear_modules_json:
+            cursor.execute(
+                "UPDATE courses SET modules_json = '[]' WHERE id = ?",
+                (course_id,),
+            )
+        conn.commit()
+        return {
+            "course_id": course_id,
+            "chapters": len(chapters),
+            "topics": topic_total,
+            "resources": resource_total,
+            "quizzes": quiz_total,
+            "modules_json_cleared": bool(clear_modules_json),
+        }
     except Exception:
         conn.rollback()
         raise
@@ -3593,11 +4251,13 @@ def get_courses_for_student(student_id: int):
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT program_code, academic_year, semester_or_year
+        SELECT learner_category, program_code, academic_year, semester_or_year
         FROM student_academic_profiles
         WHERE student_id = ?
     """, (student_id,))
     profile = cursor.fetchone()
+    academic_program = profile[1] if profile and profile[1] in ACADEMIC_PROGRAMS else None
+    show_open_skill_catalog = 1
 
     cursor.execute(f"""
         SELECT {COURSE_SELECT_FIELDS},
@@ -3607,25 +4267,25 @@ def get_courses_for_student(student_id: int):
         LEFT JOIN enrollments e ON e.course_id = c.id AND e.student_id = ?
         WHERE c.is_active = 1 AND c.publication_status = 'published'
           AND (
-            c.course_type IN ('legacy', 'skill')
+            EXISTS (
+              SELECT 1 FROM enrollments e2
+              WHERE e2.course_id = c.id AND e2.student_id = ?
+            )
+            OR (c.course_type IN ('legacy', 'skill') AND ? = 1)
             OR (
                 c.course_type = 'academic'
+                AND ? IS NOT NULL
                 AND c.program_code = ?
-                AND c.academic_year = ?
-                AND c.semester_or_year = ?
-            )
-            OR EXISTS (
-              SELECT 1 FROM enrollments e
-              WHERE e.course_id = c.id AND e.student_id = ?
+                AND c.program_code NOT IN ('BSc', 'BA')
             )
           )
         ORDER BY c.id
     """, (
         student_id,
-        profile[0] if profile else None,
-        profile[1] if profile else None,
-        profile[2] if profile else None,
         student_id,
+        show_open_skill_catalog,
+        academic_program,
+        academic_program,
     ))
     rows = cursor.fetchall()
     courses = []
@@ -3633,9 +4293,14 @@ def get_courses_for_student(student_id: int):
         course = _course_record(row)
         if row[23] is not None:
             completed_ids, _ = _read_module_progress(row[22])
-            course["progress_pct"] = _calculate_course_progress(
+            detail = _course_progress_detail(
                 cursor, student_id, row[0], json.loads(row[7]), completed_ids
             )
+            course["progress_pct"] = detail["progress_pct"]
+            course["topic_completed"] = detail["topic_completed"]
+            course["topic_total"] = detail["topic_total"]
+            course["module_completed"] = detail["module_completed"]
+            course["module_total"] = detail["module_total"]
         courses.append(course)
     conn.close()
     return courses
@@ -4524,9 +5189,14 @@ def save_topic_resource(
     original_filename: str | None = None,
     mime_type: str | None = None,
     content: bytes | None = None,
+    category: str | None = None,
 ) -> int:
     resource_type = (resource_type or "").strip().lower()
     clean_title = (title or "").strip()
+    valid_categories = {"notes", "videos", "examples", "exercises"}
+    clean_category = (category or "").strip().lower()
+    if clean_category and clean_category not in valid_categories:
+        raise ValueError("Category must be one of: Notes, Videos, Examples, Exercises.")
     if resource_type not in {"link", "video", "document", "reading"} or not clean_title:
         raise ValueError("Choose a supported resource type and enter its title.")
     clean_url = (url or "").strip() or None
@@ -4558,9 +5228,9 @@ def save_topic_resource(
         _assert_teacher_owns_topic(cursor, teacher_id, topic_id)
         cursor.execute("""
             INSERT INTO topic_resources (
-                topic_id, resource_type, title, url, original_filename, mime_type, content
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (topic_id, resource_type, clean_title, clean_url, filename, clean_mime, content))
+                topic_id, resource_type, title, url, original_filename, mime_type, content, category
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (topic_id, resource_type, clean_title, clean_url, filename, clean_mime, content, clean_category or None))
         resource_id = cursor.lastrowid
         conn.commit()
         return resource_id
@@ -4648,6 +5318,504 @@ def _topic_has_active_quiz(cursor, topic_id) -> bool:
           )
     """, (topic_id,))
     return cursor.fetchone() is not None
+
+
+def get_enrollment_id(student_id: int, course_id: int) -> int | None:
+    """Return the enrollment id for a student in a course, or None."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def get_topic_status(student_id: int, course_id: int, topic_id: int) -> str:
+    """Return the topic status for a student: locked, available,
+    quiz_pending, in_progress, or passed.
+
+    Derived entirely from the database so it survives refreshes and
+    logouts.  ``in_progress`` is a session-state-only concept and is
+    never returned here — callers should layer it on top.
+    """
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT ch.course_id FROM course_topics t
+            JOIN course_chapters ch ON ch.id = t.chapter_id
+            WHERE t.id = ? AND t.is_active = 1 AND ch.is_active = 1
+        """, (topic_id,))
+        row = cursor.fetchone()
+        if not row:
+            return "locked"
+        resolved_course_id = row[0]
+
+        if not _topic_is_unlocked(cursor, student_id, resolved_course_id, topic_id):
+            return "locked"
+
+        cursor.execute("""
+            SELECT completed FROM topic_progress
+            WHERE student_id = ? AND topic_id = ?
+        """, (student_id, topic_id))
+        progress = cursor.fetchone()
+        if progress and progress[0]:
+            return "passed"
+
+        # Look up enrollment for this student+course (needed for resource progress)
+        enrollment_row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, resolved_course_id)).fetchone()
+        if not enrollment_row:
+            return "available"
+        enrollment_id = enrollment_row[0]
+
+        # Quiz gating: all four required categories must be present and fully completed
+        if not are_all_topic_resources_completed(student_id, enrollment_id, topic_id):
+            return "available"
+
+        cursor.execute("""
+            SELECT 1 FROM topic_quizzes q
+            WHERE q.topic_id = ? AND q.is_active = 1
+              AND EXISTS (
+                  SELECT 1 FROM topic_quiz_questions qq WHERE qq.quiz_id = q.id
+              )
+        """, (topic_id,))
+        has_quiz = cursor.fetchone() is not None
+
+        if has_quiz:
+            return "quiz_pending"
+        return "available"
+    finally:
+        conn.close()
+
+
+def get_topic_quiz_attempt_count(student_id: int, quiz_id: int) -> int:
+    """Return the number of Learning Quiz attempts a student has made
+    for a given quiz.  Used to detect refresh-related duplicate attempts."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT COUNT(*) FROM topic_quiz_attempts
+            WHERE quiz_id = ? AND student_id = ?
+        """, (quiz_id, student_id))
+        return int(cursor.fetchone()[0])
+    finally:
+        conn.close()
+
+
+def migrate_add_resource_completion_schema() -> dict:
+    """Idempotent migration: adds category column to topic_resources and
+    creates topic_resource_progress table. Safe to run multiple times.
+    Does NOT run at app startup — must be called explicitly.
+    """
+    actions = []
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        columns = [row[1] for row in cursor.execute("PRAGMA table_info(topic_resources)").fetchall()]
+        if "category" not in columns:
+            cursor.execute("ALTER TABLE topic_resources ADD COLUMN category TEXT")
+            actions.append("added category column to topic_resources")
+        tables = [row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        if "topic_resource_progress" not in tables:
+            cursor.execute("""
+                CREATE TABLE topic_resource_progress (
+                    student_id INTEGER NOT NULL,
+                    enrollment_id INTEGER NOT NULL,
+                    resource_id INTEGER NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1)),
+                    completed_at TIMESTAMP,
+                    PRIMARY KEY (student_id, enrollment_id, resource_id),
+                    FOREIGN KEY (student_id) REFERENCES students(id),
+                    FOREIGN KEY (enrollment_id) REFERENCES enrollments(id),
+                    FOREIGN KEY (resource_id) REFERENCES topic_resources(id)
+                )
+            """)
+            actions.append("created topic_resource_progress table")
+        index_names = [row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()]
+        if "idx_topic_resource_progress_student" not in index_names:
+            cursor.execute("""
+                CREATE INDEX idx_topic_resource_progress_student
+                ON topic_resource_progress(student_id, completed)
+            """)
+            actions.append("created idx_topic_resource_progress_student index")
+        if "idx_topic_resource_progress_resource" not in index_names:
+            cursor.execute("""
+                CREATE INDEX idx_topic_resource_progress_resource
+                ON topic_resource_progress(resource_id, completed)
+            """)
+            actions.append("created idx_topic_resource_progress_resource index")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return {"actions": actions}
+
+
+def migrate_remedial_plan_completed_status() -> dict:
+    """Explicit migration: widen remedial_plans.status CHECK to allow
+    'completed' — the terminal state after a passed remedial retest.
+
+    SQLite cannot alter CHECK constraints, so the table is rebuilt with
+    identical columns/indexes while preserving every row (foreign_keys
+    off during rebuild, foreign_key_check before commit). Plans that
+    already have a passed retest attempt are promoted to 'completed'.
+    Idempotent. Does NOT run at app startup — must be called explicitly.
+    """
+    actions = []
+    conn = get_connection()
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        cursor = conn.cursor()
+        row = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='remedial_plans'").fetchone()
+        if not row:
+            conn.commit()
+            return {"actions": ["remedial_plans table missing — skipped"]}
+        if "'completed'" in (row[0] or ""):
+            conn.commit()
+            return {"actions": ["already migrated"]}
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""
+            CREATE TABLE remedial_plans_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id INTEGER NOT NULL,
+                topic_id INTEGER NOT NULL,
+                course_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'lessons_completed', 'completed')),
+                current_level INTEGER NOT NULL DEFAULT 1
+                    CHECK (current_level BETWEEN 1 AND 3),
+                cycle_count INTEGER NOT NULL DEFAULT 0,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (student_id, topic_id),
+                FOREIGN KEY (student_id) REFERENCES students(id),
+                FOREIGN KEY (topic_id) REFERENCES course_topics(id),
+                FOREIGN KEY (course_id) REFERENCES courses(id)
+            )
+        """)
+        cursor.execute("""
+            INSERT INTO remedial_plans_new
+                (id, student_id, topic_id, course_id, status, current_level,
+                 cycle_count, evidence_json, created_at, updated_at)
+            SELECT id, student_id, topic_id, course_id, status, current_level,
+                   cycle_count, evidence_json, created_at, updated_at
+            FROM remedial_plans
+        """)
+        cursor.execute("DROP TABLE remedial_plans")
+        cursor.execute("ALTER TABLE remedial_plans_new RENAME TO remedial_plans")
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_remedial_plans_student
+            ON remedial_plans(student_id, status)
+        """)
+        cursor.execute("""
+            UPDATE remedial_plans
+            SET status = 'completed'
+            WHERE status = 'lessons_completed'
+              AND EXISTS (
+                  SELECT 1 FROM remedial_attempts a
+                  JOIN remedial_quizzes q ON q.id = a.quiz_id
+                  WHERE q.plan_id = remedial_plans.id AND a.passed = 1
+              )
+        """)
+        promoted = cursor.rowcount
+        max_id = cursor.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM remedial_plans"
+        ).fetchone()[0]
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_sequence WHERE name='remedial_plans'"
+        ).fetchone():
+            cursor.execute(
+                "UPDATE sqlite_sequence SET seq=? WHERE name='remedial_plans'",
+                (max_id,))
+        else:
+            cursor.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES('remedial_plans', ?)",
+                (max_id,))
+        cursor.execute("PRAGMA foreign_key_check")
+        conn.commit()
+        actions.append("rebuild remedial_plans with 'completed' status")
+        if promoted:
+            actions.append(
+                f"promoted {promoted} plan(s) with passed retests to 'completed'"
+            )
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+        except sqlite3.Error:
+            pass
+        conn.close()
+    return {"actions": actions}
+
+
+def mark_topic_resource_completed(student_id: int, enrollment_id: int, resource_id: int) -> None:
+    """Mark a topic resource as completed for a specific student+enrollment.
+
+    Enforces:
+    - Enrollment belongs to the student.
+    - Enrollment belongs to the resource's course.
+    - Resource belongs to the exact topic + course.
+    - Topic is currently unlocked.
+    Raises PermissionError on any violation.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        enrollment_row = cursor.execute("""
+            SELECT e.course_id FROM enrollments e
+            WHERE e.id = ? AND e.student_id = ?
+        """, (enrollment_id, student_id)).fetchone()
+        if not enrollment_row:
+            conn.rollback()
+            raise PermissionError("Enrollment not found or does not belong to this student.")
+        course_id = enrollment_row[0]
+        resource_row = cursor.execute("""
+            SELECT r.id, t.id, ch.course_id
+            FROM topic_resources r
+            JOIN course_topics t ON t.id = r.topic_id
+            JOIN course_chapters ch ON ch.id = t.chapter_id
+            WHERE r.id = ?
+        """, (resource_id,)).fetchone()
+        if not resource_row:
+            conn.rollback()
+            raise PermissionError("The learning resource does not exist.")
+        resource_course_id = resource_row[2]
+        topic_id = resource_row[1]
+        if resource_course_id != course_id:
+            conn.rollback()
+            raise PermissionError("Resource does not belong to this enrollment's course.")
+        if not _topic_is_unlocked(cursor, student_id, course_id, topic_id):
+            conn.rollback()
+            raise PermissionError("Cannot mark resources for a locked topic.")
+        cursor.execute("""
+            INSERT INTO topic_resource_progress
+                (student_id, enrollment_id, resource_id, completed, completed_at)
+            VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+            ON CONFLICT(student_id, enrollment_id, resource_id) DO UPDATE SET
+                completed = 1, completed_at = CURRENT_TIMESTAMP
+        """, (student_id, enrollment_id, resource_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_topic_resource_progress(student_id: int, enrollment_id: int, topic_id: int) -> list:
+    """Return per-resource completion status for a topic."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        enrollment_row = cursor.execute("""
+            SELECT e.course_id FROM enrollments e
+            WHERE e.id = ? AND e.student_id = ?
+        """, (enrollment_id, student_id)).fetchone()
+        if not enrollment_row:
+            raise PermissionError("Enrollment not found or does not belong to this student.")
+        course_id = enrollment_row[0]
+        topic_row = cursor.execute("""
+            SELECT t.id FROM course_topics t
+            JOIN course_chapters ch ON ch.id = t.chapter_id
+            WHERE t.id = ? AND ch.course_id = ?
+        """, (topic_id, course_id)).fetchone()
+        if not topic_row:
+            raise PermissionError("Topic not found or does not belong to this course.")
+        rows = cursor.execute("""
+            SELECT r.id, r.resource_type, r.title, r.category,
+                   COALESCE(p.completed, 0) AS completed
+            FROM topic_resources r
+            LEFT JOIN topic_resource_progress p
+              ON p.resource_id = r.id
+             AND p.student_id = ? AND p.enrollment_id = ?
+            WHERE r.topic_id = ?
+            ORDER BY r.id
+        """, (student_id, enrollment_id, topic_id)).fetchall()
+        return [{
+            "id": row[0], "type": row[1], "title": row[2], "category": row[3],
+            "completed": bool(row[4]),
+        } for row in rows]
+    finally:
+        conn.close()
+
+
+def are_all_topic_resources_completed(student_id: int, enrollment_id: int, topic_id: int, *, cursor=None) -> bool:
+    """Return True only when all four required categories are present and
+    every resource in each category is completed for this student+enrollment."""
+    owns_conn = cursor is None
+    conn = get_connection() if owns_conn else None
+    try:
+        cur = cursor or conn.cursor()
+        try:
+            rows = cur.execute("""
+                SELECT r.category,
+                       COUNT(r.id) AS total,
+                       SUM(COALESCE(p.completed, 0)) AS completed
+                FROM topic_resources r
+                LEFT JOIN topic_resource_progress p
+                  ON p.resource_id = r.id
+                 AND p.student_id = ? AND p.enrollment_id = ?
+                WHERE r.topic_id = ?
+                GROUP BY r.category
+            """, (student_id, enrollment_id, topic_id)).fetchall()
+            schema_legacy = False
+        except sqlite3.OperationalError:
+            schema_legacy = True
+            try:
+                rows = cur.execute("""
+                    SELECT r.category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id = ?
+                    GROUP BY r.category
+                """, (topic_id,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = cur.execute("""
+                    SELECT NULL AS category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id = ?
+                """, (topic_id,)).fetchall()
+        categories = {}
+        has_category_data = False
+        for row in rows:
+            category, total, completed = row
+            if category is not None and str(category).strip() != "":
+                has_category_data = True
+            categories[category] = {"resources": total, "completed": completed or 0}
+        # Legacy DBs without resource-completion schema/category data: do not block.
+        if schema_legacy and not has_category_data:
+            return True
+        required = {"notes", "videos", "examples", "exercises"}
+        for cat in required:
+            if cat not in categories or categories[cat]["resources"] < 1:
+                return False
+            if categories[cat]["completed"] != categories[cat]["resources"]:
+                return False
+        return True
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
+
+
+def get_topic_resource_category_status(student_id: int, enrollment_id: int, topic_id: int) -> dict:
+    """Return per-category completion status for UI display."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        try:
+            rows = cursor.execute("""
+                SELECT r.category,
+                       COUNT(r.id) AS total,
+                       SUM(COALESCE(p.completed, 0)) AS completed
+                FROM topic_resources r
+                LEFT JOIN topic_resource_progress p
+                  ON p.resource_id = r.id
+                 AND p.student_id = ? AND p.enrollment_id = ?
+                WHERE r.topic_id = ?
+                GROUP BY r.category
+            """, (student_id, enrollment_id, topic_id)).fetchall()
+        except sqlite3.OperationalError:
+            # Legacy schemas may lack topic_resources.category and/or
+            # topic_resource_progress. Fall back to best-effort counts.
+            try:
+                rows = cursor.execute("""
+                    SELECT r.category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id = ?
+                    GROUP BY r.category
+                """, (topic_id,)).fetchall()
+            except sqlite3.OperationalError:
+                rows = cursor.execute("""
+                    SELECT NULL AS category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id = ?
+                """, (topic_id,)).fetchall()
+        categories = {}
+        total_resources = 0
+        for row in rows:
+            category, total, completed = row
+            total_resources += int(total or 0)
+            categories[category] = {
+                "resources": total,
+                "completed": completed or 0,
+                "missing": total == 0 or (completed or 0) < total,
+            }
+        required = ["notes", "videos", "examples", "exercises"]
+        missing = [cat for cat in required if cat not in categories or categories[cat]["resources"] == 0]
+        incomplete = [cat for cat in required if cat in categories and categories[cat]["completed"] != categories[cat]["resources"]]
+        all_present = len(missing) == 0
+        all_completed = all_present and len(incomplete) == 0
+        return {
+            "categories": categories,
+            "required": required,
+            "missing_categories": missing,
+            "incomplete_categories": incomplete,
+            "all_required_present": all_present,
+            "all_required_completed": all_completed,
+            "resources_configured": total_resources > 0,
+            "total_resources": total_resources,
+            "quiz_blocked_reason": (
+                "Missing required categories: " + ", ".join(missing)
+                if missing else (
+                    "Incomplete categories: " + ", ".join(incomplete)
+                    if incomplete else ""
+                )
+            ),
+        }
+    finally:
+        conn.close()
+
+
+def get_topics_with_incomplete_resource_config(course_id: int) -> list:
+    """Return topics missing any required resource category (teacher/admin view)."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT t.id, t.title, ch.title
+            FROM course_topics t
+            JOIN course_chapters ch ON ch.id = t.chapter_id
+            WHERE ch.course_id = ? AND ch.is_active = 1 AND t.is_active = 1
+            ORDER BY ch.position, t.position
+        """, (course_id,))
+        topics = cursor.fetchall()
+        result = []
+        for topic_id, topic_title, chapter_title in topics:
+            rows = cursor.execute("""
+                SELECT r.category, COUNT(r.id)
+                FROM topic_resources r
+                WHERE r.topic_id = ?
+                GROUP BY r.category
+            """, (topic_id,)).fetchall()
+            categories = {row[0]: row[1] for row in rows}
+            required = ["notes", "videos", "examples", "exercises"]
+            missing = [cat for cat in required if cat not in categories or categories[cat] == 0]
+            if missing:
+                result.append({
+                    "topic_id": topic_id,
+                    "topic_title": topic_title,
+                    "chapter_title": chapter_title,
+                    "missing_categories": missing,
+                })
+        return result
+    finally:
+        conn.close()
 
 
 def _record_topic_mastery_completion(
@@ -4756,44 +5924,109 @@ def get_course_outline(
         result = []
         is_first_topic = True
         prev_topic_completed = True
-        for chapter in chapters:
-            cursor.execute("""
-                SELECT t.id, t.title, t.description, t.learning_objectives,
+        # Preload chapter topics in one query.
+        chapter_ids = [ch[0] for ch in chapters]
+        topics_by_chapter = {cid: [] for cid in chapter_ids}
+        if chapter_ids:
+            placeholders = ",".join("?" for _ in chapter_ids)
+            cursor.execute(f"""
+                SELECT t.chapter_id, t.id, t.title, t.description, t.learning_objectives,
                        t.notes, t.important_concepts, t.position, t.is_active
                 FROM course_topics t
-                WHERE t.chapter_id = ? AND (? = 1 OR t.is_active = 1)
-                ORDER BY t.position, t.id
-            """, (chapter[0], int(teacher_id is not None)))
-            topics = cursor.fetchall()
+                WHERE t.chapter_id IN ({placeholders}) AND (? = 1 OR t.is_active = 1)
+                ORDER BY t.chapter_id, t.position, t.id
+            """, (*chapter_ids, int(teacher_id is not None)))
+            for row in cursor.fetchall():
+                topics_by_chapter.setdefault(row[0], []).append(row[1:])
+        all_topic_ids = [t[0] for cid in chapter_ids for t in topics_by_chapter.get(cid, [])]
+        # Enrollment id once.
+        enrollment_id = None
+        if student_id is not None:
+            erow = cursor.execute(
+                "SELECT id FROM enrollments WHERE student_id = ? AND course_id = ?",
+                (student_id, course_id),
+            ).fetchone()
+            enrollment_id = erow[0] if erow else None
+        # Bulk resources.
+        resources_by_topic = {tid: [] for tid in all_topic_ids}
+        if all_topic_ids:
+            ph = ",".join("?" for _ in all_topic_ids)
+            try:
+                cursor.execute(f"""
+                    SELECT id, topic_id, resource_type, title, url, original_filename, mime_type, content, category
+                    FROM topic_resources WHERE topic_id IN ({ph}) ORDER BY topic_id, id
+                """, tuple(all_topic_ids))
+                for item in cursor.fetchall():
+                    resources_by_topic.setdefault(item[1], []).append(item)
+            except sqlite3.OperationalError:
+                cursor.execute(f"""
+                    SELECT id, topic_id, resource_type, title, url, original_filename, mime_type, content, NULL AS category
+                    FROM topic_resources WHERE topic_id IN ({ph}) ORDER BY topic_id, id
+                """, tuple(all_topic_ids))
+                for item in cursor.fetchall():
+                    resources_by_topic.setdefault(item[1], []).append(item)
+        # Bulk topic progress.
+        progress_by_topic = {}
+        if student_id is not None and all_topic_ids:
+            ph = ",".join("?" for _ in all_topic_ids)
+            cursor.execute(f"""
+                SELECT topic_id, completed FROM topic_progress
+                WHERE student_id = ? AND topic_id IN ({ph})
+            """, (student_id, *all_topic_ids))
+            progress_by_topic = {r[0]: bool(r[1]) for r in cursor.fetchall()}
+        # Bulk resource completion.
+        completed_resource_ids = set()
+        if student_id is not None and enrollment_id and all_topic_ids:
+            ph = ",".join("?" for _ in all_topic_ids)
+            try:
+                cursor.execute(f"""
+                    SELECT rp.resource_id
+                    FROM topic_resource_progress rp
+                    WHERE rp.student_id = ? AND rp.enrollment_id = ? AND rp.completed = 1
+                      AND rp.resource_id IN (
+                          SELECT id FROM topic_resources WHERE topic_id IN ({ph})
+                      )
+                """, (student_id, enrollment_id, *all_topic_ids))
+                completed_resource_ids = {row[0] for row in cursor.fetchall()}
+            except sqlite3.OperationalError:
+                completed_resource_ids = set()
+        # Bulk quizzes.
+        quiz_by_topic = {}
+        if all_topic_ids:
+            ph = ",".join("?" for _ in all_topic_ids)
+            cursor.execute(f"""
+                SELECT topic_id, id, title, passing_pct, time_limit_minutes, is_active
+                FROM topic_quizzes WHERE topic_id IN ({ph})
+            """, tuple(all_topic_ids))
+            for row in cursor.fetchall():
+                quiz_by_topic[row[0]] = row[1:]
+        for chapter in chapters:
+            topics = topics_by_chapter.get(chapter[0], [])
             topic_records = []
             for topic in topics:
-                cursor.execute("""
-                    SELECT id, resource_type, title, url, original_filename, mime_type, content
-                    FROM topic_resources WHERE topic_id = ? ORDER BY id
-                """, (topic[0],))
-                resource_rows = cursor.fetchall()
+                resource_rows = resources_by_topic.get(topic[0], [])
                 resources = [{
-                    "id": item[0], "type": item[1], "title": item[2], "url": item[3],
-                    "filename": item[4], "mime_type": item[5],
-                    "content": item[6],
+                    "id": item[0], "type": item[2], "title": item[3], "url": item[4],
+                    "filename": item[5], "mime_type": item[6],
+                    "content": item[7],
+                    "category": item[8],
                     "content_text": (
-                        item[6].decode("utf-8", errors="replace")
-                        if item[1] == "reading" and item[6] else None
+                        (item[7].decode("utf-8", errors="replace")
+                         if isinstance(item[7], (bytes, bytearray)) else item[7])
+                        if item[2] == "reading" and item[7] else None
                     ),
                 } for item in resource_rows]
-                cursor.execute("""
-                    SELECT q.id, q.title, q.passing_pct, q.time_limit_minutes, q.is_active
-                    FROM topic_quizzes q WHERE q.topic_id = ?
-                """, (topic[0],))
-                quiz = cursor.fetchone()
+                resource_total_count = len(resources)
+                resource_completed_count = 0
+                if student_id is not None:
+                    for resource in resources:
+                        resource["completed"] = resource["id"] in completed_resource_ids
+                        if resource["completed"]:
+                            resource_completed_count += 1
+                quiz = quiz_by_topic.get(topic[0])
                 if student_id is not None and (not quiz or not quiz[4]):
                     quiz = None
-                cursor.execute("""
-                    SELECT completed FROM topic_progress
-                    WHERE topic_id = ? AND student_id = ?
-                """, (topic[0], student_id or -1))
-                progress = cursor.fetchone()
-                topic_completed = bool(progress and progress[0])
+                topic_completed = bool(progress_by_topic.get(topic[0], False))
                 # Sequential rule: the first active topic is unlocked; every
                 # later topic unlocks only when its predecessor is completed.
                 unlocked = is_first_topic or prev_topic_completed
@@ -4815,8 +6048,23 @@ def get_course_outline(
                         "is_active": bool(topic[7]),
                         "resources": [], "quiz": None,
                         "completed": False, "locked": True,
+                        "status": "locked",
+                        "resource_total_count": 0,
+                        "resource_completed_count": 0,
                     })
                     continue
+                if topic_completed:
+                    topic_status = "passed"
+                elif quiz:
+                    # Align outline status with authoritative server-side gating.
+                    if enrollment_id and are_all_topic_resources_completed(
+                        student_id, enrollment_id, topic[0], cursor=cursor
+                    ):
+                        topic_status = "quiz_pending"
+                    else:
+                        topic_status = "available"
+                else:
+                    topic_status = "available"
                 topic_records.append({
                     "id": topic[0], "title": topic[1], "description": topic[2],
                     "learning_objectives": topic[3], "notes": topic[4],
@@ -4828,6 +6076,9 @@ def get_course_outline(
                         "time_limit_minutes": quiz[3],
                     },
                     "completed": topic_completed, "locked": False,
+                    "status": topic_status,
+                    "resource_total_count": resource_total_count,
+                    "resource_completed_count": resource_completed_count,
                 })
             result.append({
                 "id": chapter[0], "title": chapter[1], "description": chapter[2],
@@ -5039,6 +6290,18 @@ def get_topic_quiz_for_student(student_id: int, quiz_id: int) -> dict:
             raise PermissionError(
                 "Complete the previous topic and pass its quiz to unlock this topic."
             )
+        # Server-side quiz gating: all required resources must be completed
+        # before the quiz is opened/rendered.
+        enrollment_row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, quiz[4])).fetchone()
+        if not enrollment_row:
+            raise PermissionError("Not enrolled in this course.")
+        if not are_all_topic_resources_completed(student_id, enrollment_row[0], quiz[0]):
+            raise PermissionError(
+                "Complete all required learning resources before starting this quiz."
+            )
         cursor.execute("""
             SELECT id, prompt, options_json, marks, position
             FROM topic_quiz_questions WHERE quiz_id = ? ORDER BY position, id
@@ -5079,6 +6342,21 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
         if not _topic_is_unlocked(cursor, student_id, quiz[2], quiz[0]):
             raise PermissionError(
                 "Complete the previous topic and pass its quiz to unlock this topic."
+            )
+        # Server-side quiz gating: all required resources must be completed
+        # before the Learning Quiz can be submitted.
+        enrollment_row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, quiz[2])).fetchone()
+        if not enrollment_row:
+            conn.rollback()
+            raise PermissionError("Not enrolled in this course.")
+        enrollment_id = enrollment_row[0]
+        if not are_all_topic_resources_completed(student_id, enrollment_id, quiz[0]):
+            conn.rollback()
+            raise PermissionError(
+                "Complete all required learning resources before submitting this quiz."
             )
         cursor.execute("""
             SELECT id, options_json, correct_answer, marks, explanation
@@ -5147,9 +6425,29 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
             student_id, "quiz_result",
             f"Quiz result: {quiz_title}",
             f"Scored {score}/{total} ({percentage}%) — {outcome}.",
-            send_email=True)
+            send_email=True,
+            event_key=f"topic_quiz_attempt:{attempt_id}")
     except Exception:
         pass
+    if result.get("topic_completed"):
+        try:
+            topic_label = quiz_title
+            try:
+                conn2 = get_connection()
+                row = conn2.execute("SELECT title FROM course_topics WHERE id=?", (quiz[0],)).fetchone()
+                conn2.close()
+                if row and row[0]:
+                    topic_label = row[0]
+            except Exception:
+                pass
+            dispatch_student_learning_event(
+                student_id, "topic_completed",
+                f"Topic completed: {topic_label}",
+                f"You completed {topic_label} by scoring {percentage}% ({score}/{total}).",
+                send_email=False,
+            )
+        except Exception:
+            pass
     if passed:
         issue_course_certificate(student_id, course_id)
     return result
@@ -5432,17 +6730,18 @@ def get_student_topic_quiz_answer_details(student_id: int):
         if not rows:
             return []
 
+        quiz_ids = sorted({row[1] for row in rows})
         questions_by_quiz = {}
-        for row in rows:
-            quiz_id = row[1]
-            if quiz_id in questions_by_quiz:
-                continue
-            cursor.execute("""
+        if quiz_ids:
+            placeholders = ",".join("?" for _ in quiz_ids)
+            cursor.execute(f"""
                 SELECT id, prompt, options_json, correct_answer,
-                       explanation, marks
-                FROM topic_quiz_questions WHERE quiz_id = ?
-            """, (quiz_id,))
-            questions_by_quiz[quiz_id] = cursor.fetchall()
+                       explanation, marks, quiz_id
+                FROM topic_quiz_questions
+                WHERE quiz_id IN ({placeholders})
+            """, quiz_ids)
+            for q in cursor.fetchall():
+                questions_by_quiz.setdefault(q[6], []).append(q[:6])
 
         attempts = []
         for row in rows:
@@ -5515,7 +6814,7 @@ def get_student_topic_quiz_answer_details(student_id: int):
 # ------------------------------------------------------------------
 
 _REMEDIAL_MIN_MISSES = 2
-_REMEDIAL_MAX_ACCURACY = 70.0
+_REMEDIAL_MAX_ACCURACY = 80.0
 
 
 def _remedial_topic_context(cursor, student_id, topic_id):
@@ -5627,6 +6926,48 @@ def _remedial_evidence(cursor, student_id, topic_id):
     return evidence, seen, missed_count
 
 
+_REMEDIAL_CHECK_PATCHES = {
+    # Defective Gemini-generated check (stored lesson content): options were
+    # valid but rendered inline, and distractors were ambiguous. Replaced at
+    # read time with an approved single-correct-answer MCQ — stored rows are
+    # never modified, so historical data and the live DB stay untouched.
+    "Which of the following code snippets correctly adheres to Python's comment syntax, identifier naming rules, and output functionality?": {
+        "prompt": "Which Python snippet correctly uses a comment, a valid identifier, and prints the user id?",
+        "options": [
+            {"id": "A", "text": "# Set user details\n_user_id = 101\nprint(_user_id)"},
+            {"id": "B", "text": "// Set user details\nuser_id = 101\nprint(user_id)"},
+            {"id": "C", "text": "# Set user details\nuser-id = 101\nprint(user-id)"},
+            {"id": "D", "text": "# Set user details\n_user_id = 101\ninput(_user_id)"},
+        ],
+        "correct_answer": "A",
+        "explanation": (
+            "A uses '#' for the comment, '_user_id' is a valid Python "
+            "identifier, and print() outputs the value. B uses '//' which is "
+            "not a Python comment. C uses hyphens inside the identifier, a "
+            "syntax error. D calls input(), which waits for keyboard input "
+            "instead of printing the value."
+        ),
+    },
+}
+
+
+def _patch_remedial_check(content):
+    """Apply approved content corrections to a decoded lesson dict."""
+    if not isinstance(content, dict):
+        return content
+    check = content.get("check")
+    if not isinstance(check, dict):
+        return content
+    prompt = str(check.get("prompt") or "")
+    patch = _REMEDIAL_CHECK_PATCHES.get(prompt)
+    if patch and any("_user_id" in str(o.get("text", ""))
+                     for o in check.get("options") or [] if isinstance(o, dict)):
+        content = dict(content)
+        content["check"] = dict(check)
+        content["check"].update(patch)
+    return content
+
+
 def _plan_to_dict(row, lessons=None):
     return {
         "id": row[0], "student_id": row[1], "topic_id": row[2],
@@ -5645,11 +6986,18 @@ def _fetch_plan(cursor, plan_id):
     """, (plan_id,)).fetchone()
 
 
-def _fetch_lessons(cursor, plan_id):
-    rows = cursor.execute("""
-        SELECT id, level, cycle, title, content_json, source, created_at
-        FROM remedial_lessons WHERE plan_id = ? ORDER BY level, cycle
-    """, (plan_id,)).fetchall()
+def _fetch_lessons(cursor, plan_id, cycle=None):
+    if cycle is None:
+        rows = cursor.execute("""
+            SELECT id, level, cycle, title, content_json, source, created_at
+            FROM remedial_lessons WHERE plan_id = ? ORDER BY level, cycle
+        """, (plan_id,)).fetchall()
+    else:
+        rows = cursor.execute("""
+            SELECT id, level, cycle, title, content_json, source, created_at
+            FROM remedial_lessons WHERE plan_id = ? AND cycle = ?
+            ORDER BY level, cycle
+        """, (plan_id, int(cycle))).fetchall()
     lessons = []
     for rid, level, cycle, title, content_raw, source, created in rows:
         try:
@@ -5658,7 +7006,8 @@ def _fetch_lessons(cursor, plan_id):
             content = {}
         lessons.append({
             "id": rid, "level": level, "cycle": cycle, "title": title,
-            "content": content, "source": source, "created_at": created,
+            "content": _patch_remedial_check(content),
+            "source": source, "created_at": created,
         })
     return lessons
 
@@ -5694,15 +7043,22 @@ def get_student_remedial_plans(student_id: int):
         conn.close()
 
 
-def get_remedial_plan_for_student(student_id: int, plan_id: int):
-    """Return one plan with its lessons; student_id must own the plan."""
+def get_remedial_plan_for_student(student_id: int, plan_id: int,
+                                  lessons_cycle: int | None = None):
+    """Return one plan with its lessons; student_id must own the plan.
+
+    lessons_cycle optionally restricts the returned lessons to a single
+    retest cycle — the remedial UI only renders the current cycle, so this
+    avoids decoding every historical lesson on each page rerun.
+    """
     conn = get_connection()
     try:
         cursor = conn.cursor()
         row = _fetch_plan(cursor, plan_id)
         if not row or row[1] != student_id:
             raise PermissionError("Remedial plan not found.")
-        plan = _plan_to_dict(row, _fetch_lessons(cursor, plan_id))
+        plan = _plan_to_dict(row, _fetch_lessons(
+            cursor, plan_id, cycle=lessons_cycle))
         topic = cursor.execute("""
             SELECT t.title, ch.title, c.title
             FROM course_topics t
@@ -5726,8 +7082,9 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
     """Create (once) or return the student's remedial plan for a topic.
 
     Requires confirmed weakness evidence: at least 2 missed questions and
-    below-70% accuracy across stored topic-quiz attempts — the same
-    thresholds as Phase 2a. Watchlist-level evidence cannot create a plan.
+    below-80% accuracy across stored topic-quiz attempts — aligned with the
+    8/10 topic-quiz pass mark so any failing score can trigger remedial.
+    Watchlist-level evidence cannot create a plan.
     """
     from utils.remedial_content import build_remedial_lessons
 
@@ -5751,6 +7108,26 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
             return get_remedial_plan_for_student(student_id, existing[0])
 
         resources = _remedial_topic_resources(cursor, topic_id)
+        preferred_language = "English"
+        try:
+            row = cursor.execute(
+                "SELECT preferred_language FROM student_learning_preferences WHERE student_id=?",
+                (student_id,),
+            ).fetchone()
+            if row:
+                preferred_language = _normalize_remedial_language(row[0])
+        except Exception:
+            preferred_language = "English"
+        # If no persisted preference table/row, honor plan evidence language.
+        if preferred_language == "English":
+            try:
+                plan_row = cursor.execute("SELECT evidence_json FROM remedial_plans WHERE student_id=? AND topic_id=? ORDER BY id DESC LIMIT 1", (student_id, topic_id)).fetchone()
+                if plan_row:
+                    ev = json.loads(plan_row[0] or "{}")
+                    if isinstance(ev, dict) and ev.get("language"):
+                        preferred_language = _normalize_remedial_language(ev.get("language"))
+            except Exception:
+                pass
         lessons = build_remedial_lessons(
             topic_title=context["topic_title"],
             chapter_title=context["chapter_title"],
@@ -5759,9 +7136,11 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
             important_concepts=context["important_concepts"],
             evidence=evidence,
             resources=resources,
+            language=preferred_language,
         )
         evidence_snapshot = {
             "seen": seen, "missed": missed, "accuracy": accuracy,
+            "language": preferred_language,
             "questions": [
                 {k: e[k] for k in (
                     "question_id", "prompt", "selected_text", "correct_text",
@@ -5789,7 +7168,7 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
             """, (plan_id, lesson["level"], lesson["title"],
                   json.dumps(lesson, ensure_ascii=False)))
         conn.commit()
-        return get_remedial_plan_for_student(student_id, plan_id)
+        plan = get_remedial_plan_for_student(student_id, plan_id)
     except Exception:
         try:
             conn.rollback()
@@ -5801,6 +7180,17 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
             conn.close()
         except sqlite3.Error:
             pass
+    try:
+        topic_title = plan.get("topic_title") or context.get("topic_title") or "this topic"
+        dispatch_student_learning_event(
+            student_id, "remedial_assigned",
+            f"Remedial plan assigned: {topic_title}",
+            f"A personalized remedial plan was created for {topic_title}. Complete the levels to unlock the retest.",
+            send_email=False,
+        )
+    except Exception:
+        pass
+    return plan
 
 
 def submit_remedial_check(
@@ -5844,6 +7234,7 @@ def submit_remedial_check(
             content = json.loads(lesson_row[0] or "{}")
         except (TypeError, ValueError):
             content = {}
+        content = _patch_remedial_check(content)
         check = content.get("check") or {}
         options = check.get("options") or []
         if check.get("unavailable") or not options:
@@ -5866,7 +7257,7 @@ def submit_remedial_check(
                 WHERE id = ?
             """, (new_level, new_status, plan_id))
         conn.commit()
-        return {
+        result = {
             "passed": correct,
             "correct_answer": str(check.get("correct_answer")),
             "explanation": check.get("explanation", ""),
@@ -5885,6 +7276,28 @@ def submit_remedial_check(
             conn.close()
         except sqlite3.Error:
             pass
+    # Student-only in-app progress note (no parent fanout/email; default matrix).
+    try:
+        conn2 = get_connection()
+        try:
+            conn2.execute("BEGIN IMMEDIATE")
+            cur2 = conn2.cursor()
+            title = f"Remedial level {level} {'passed' if result['passed'] else 'not passed'}"
+            msg = (
+                f"You {'passed' if result['passed'] else 'did not pass'} the Level {level} understanding check."
+                + (" Next level unlocked." if result['passed'] and not result['plan_completed'] else "")
+                + (" All remedial lessons completed. You can take the retest." if result['plan_completed'] else "")
+            )
+            _insert_notification(cur2, student_id, "remedial_progress", title, msg)
+            conn2.commit()
+        except Exception:
+            conn2.rollback()
+            raise
+        finally:
+            conn2.close()
+    except Exception:
+        pass
+    return result
 
 
 # ------------------------------------------------------------------
@@ -5976,6 +7389,23 @@ def _advance_remedial_cycle(cursor, student_id, plan):
     topic_ctx = _remedial_topic_context(cursor, student_id, topic_id)
     evidence = _remedial_cycle_evidence(cursor, student_id, topic_id, plan_id)
     resources = _remedial_topic_resources(cursor, topic_id)
+    preferred_language = "English"
+    try:
+        row = cursor.execute(
+            "SELECT preferred_language FROM student_learning_preferences WHERE student_id=?",
+            (student_id,),
+        ).fetchone()
+        if row:
+            preferred_language = _normalize_remedial_language(row[0])
+    except Exception:
+        preferred_language = "English"
+    if preferred_language == "English":
+        try:
+            ev = json.loads(plan[7] or "{}") if len(plan) > 7 else {}
+            if isinstance(ev, dict) and ev.get("language"):
+                preferred_language = _normalize_remedial_language(ev.get("language"))
+        except Exception:
+            pass
     lessons = build_remedial_lessons(
         topic_title=topic_ctx["topic_title"],
         chapter_title=topic_ctx["chapter_title"],
@@ -5985,6 +7415,7 @@ def _advance_remedial_cycle(cursor, student_id, plan):
         evidence=evidence,
         resources=resources,
         cycle=new_cycle,
+        language=preferred_language,
     )
     cursor.execute("""
         UPDATE remedial_quizzes SET is_active = 0 WHERE plan_id = ?
@@ -6035,6 +7466,29 @@ _REMEDIAL_RETEST_PASS_PCT = 80.0  # 8/10 mastery, aligned with Phase 1 floor
 _REMEDIAL_GEN_COOLDOWN_SECONDS = 30 * 60  # retry Gemini lesson gen after 30 min
 
 
+def _remedial_plan_supports_completed_status(cursor) -> bool:
+    """True when remedial_plans.status CHECK allows 'completed'
+    (i.e. migrate_remedial_plan_completed_status has been applied)."""
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' "
+        "AND name='remedial_plans'"
+    ).fetchone()
+    return bool(row and row[0] and "'completed'" in row[0])
+
+
+def _remedial_plan_has_passed_attempt(cursor, student_id, plan_id) -> bool:
+    """True once the student has a passed attempt on any quiz belonging
+    to this remedial plan — the terminal-state marker that also keeps
+    pre-migration databases (status stuck at 'lessons_completed') from
+    regenerating or re-offering the retest."""
+    return cursor.execute("""
+        SELECT 1 FROM remedial_attempts a
+        JOIN remedial_quizzes q ON q.id = a.quiz_id
+        WHERE q.plan_id = ? AND a.student_id = ? AND a.passed = 1
+        LIMIT 1
+    """, (plan_id, student_id)).fetchone() is not None
+
+
 def _remedial_plan_row_for_student(cursor, student_id, plan_id):
     row = _fetch_plan(cursor, plan_id)
     if not row or row[1] != student_id:
@@ -6042,8 +7496,78 @@ def _remedial_plan_row_for_student(cursor, student_id, plan_id):
     return row
 
 
+def _normalize_remedial_language(language):
+    lang = str(language or "English").strip().lower()
+    if lang in {"hi", "hindi"}:
+        return "Hindi"
+    if lang in {"mr", "marathi"}:
+        return "Marathi"
+    return "English"
+
+
+def ensure_student_learning_preferences_schema():
+    """Additive schema for student learning preferences (language etc.)."""
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS student_learning_preferences (
+                student_id INTEGER PRIMARY KEY,
+                preferred_language TEXT NOT NULL DEFAULT 'English',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (student_id) REFERENCES students(id)
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_student_preferred_language(student_id: int) -> str:
+    try:
+        conn = get_connection()
+    except Exception:
+        return "English"
+    try:
+        row = conn.execute(
+            "SELECT preferred_language FROM student_learning_preferences WHERE student_id=?",
+            (student_id,),
+        ).fetchone()
+        if not row:
+            return "English"
+        return _normalize_remedial_language(row[0])
+    except sqlite3.Error:
+        return "English"
+    finally:
+        conn.close()
+
+
+def set_student_preferred_language(student_id: int, language: str) -> str:
+    """Persist language preference only when the additive schema exists.
+    Does not create schema automatically (live DB safety)."""
+    lang = _normalize_remedial_language(language)
+    conn = get_connection()
+    try:
+        has_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='student_learning_preferences'"
+        ).fetchone()
+        if not has_table:
+            return lang
+        conn.execute("""
+            INSERT INTO student_learning_preferences (student_id, preferred_language, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(student_id) DO UPDATE SET
+                preferred_language=excluded.preferred_language,
+                updated_at=CURRENT_TIMESTAMP
+        """, (student_id, lang))
+        conn.commit()
+        return lang
+    finally:
+        conn.close()
+
+
 def _remedial_gen_context(cursor, plan, topic_ctx):
-    """Anonymized generation context — no student identifiers.
+    """Anonymized generation context - no student identifiers.
 
     Cycle 0 uses the original topic-quiz miss snapshot stored on the
     plan. Later adaptive cycles use the merged cycle evidence instead:
@@ -6062,6 +7586,26 @@ def _remedial_gen_context(cursor, plan, topic_ctx):
                 "correct_answer_id", "explanation")}
             for e in merged[:10]
         ] or questions
+    language = "English"
+    try:
+        row = cursor.execute(
+            "SELECT preferred_language FROM student_learning_preferences WHERE student_id=?",
+            (plan["student_id"],),
+        ).fetchone()
+        if row:
+            language = _normalize_remedial_language(row[0])
+    except Exception:
+        # No schema/table or read issue - fall back to plan evidence language.
+        lang_from_evidence = (evidence or {}).get("language") if isinstance(evidence, dict) else None
+        if lang_from_evidence:
+            language = _normalize_remedial_language(lang_from_evidence)
+        else:
+            language = "English"
+    # If table exists but no pref set, still honor plan evidence language.
+    if language == "English":
+        lang_from_evidence = (evidence or {}).get("language") if isinstance(evidence, dict) else None
+        if lang_from_evidence:
+            language = _normalize_remedial_language(lang_from_evidence)
     return {
         "topic_title": topic_ctx["topic_title"],
         "chapter_title": topic_ctx["chapter_title"],
@@ -6070,6 +7614,7 @@ def _remedial_gen_context(cursor, plan, topic_ctx):
         "important_concepts": topic_ctx["important_concepts"],
         "evidence": questions or [],
         "resources": _remedial_topic_resources(cursor, plan["topic_id"]),
+        "language": language,
     }
 
 
@@ -6132,6 +7677,7 @@ def upgrade_remedial_lesson(student_id: int, plan_id: int, level: int):
             content = json.loads(content_raw or "{}")
         except (TypeError, ValueError):
             content = {}
+        content = _patch_remedial_check(content)
         if source == "gemini":
             return {"level": level, "content": content, "source": source}
         # Cooldown: a recent generation failure for this exact
@@ -6203,6 +7749,8 @@ def get_remedial_retest_for_student(student_id: int, plan_id: int):
         row = _remedial_plan_row_for_student(cursor, student_id, plan_id)
         if row[4] != "lessons_completed":
             return None
+        if _remedial_plan_has_passed_attempt(cursor, student_id, plan_id):
+            return None
         quiz_row = cursor.execute("""
             SELECT id FROM remedial_quizzes
             WHERE plan_id = ? AND is_active = 1
@@ -6234,8 +7782,23 @@ def get_or_create_remedial_retest(student_id: int, plan_id: int) -> dict:
             raise PermissionError(
                 "Complete all three remedial levels before the retest."
             )
+        if _remedial_plan_has_passed_attempt(cursor, student_id, plan_id):
+            raise PermissionError(
+                "This remedial retest has already been passed."
+            )
         topic_id, course_id = row[2], row[3]
         topic_ctx = _remedial_topic_context(cursor, student_id, topic_id)
+        # Batch 2 resource gate applies before opening retest.
+        enrollment_row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id)).fetchone()
+        if not enrollment_row:
+            raise PermissionError("Not enrolled in this course.")
+        if not are_all_topic_resources_completed(student_id, enrollment_row[0], topic_id):
+            raise PermissionError(
+                "Complete all required learning resources before taking this retest."
+            )
 
         existing = cursor.execute("""
             SELECT id FROM remedial_quizzes
@@ -6355,6 +7918,17 @@ def submit_remedial_quiz_attempt(
             raise PermissionError(
                 "Complete the previous topic and pass its quiz to unlock this topic."
             )
+        # Batch 2 resource gate also applies to remedial retests.
+        enrollment_row = cursor.execute("""
+            SELECT id FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id)).fetchone()
+        if not enrollment_row:
+            raise PermissionError("Not enrolled in this course.")
+        if not are_all_topic_resources_completed(student_id, enrollment_row[0], topic_id):
+            raise PermissionError(
+                "Complete all required learning resources before taking this retest."
+            )
         rows = cursor.execute("""
             SELECT id, options_json, correct_answer, marks, explanation
             FROM remedial_quiz_questions WHERE quiz_id = ?
@@ -6395,7 +7969,24 @@ def submit_remedial_quiz_attempt(
             cursor, student_id, course_id, topic_id, percentage,
             _REMEDIAL_RETEST_PASS_PCT)
         new_cycle = None
-        if not passed:
+        if passed:
+            # Terminal state: deactivate this retest and mark the plan
+            # completed (or rely on the passed-attempt guard on schemas
+            # where the status CHECK does not yet allow 'completed').
+            cursor.execute(
+                "UPDATE remedial_quizzes SET is_active = 0 WHERE id = ?",
+                (quiz_id,))
+            plan_status = (
+                "completed"
+                if _remedial_plan_supports_completed_status(cursor)
+                else "lessons_completed"
+            )
+            cursor.execute("""
+                UPDATE remedial_plans
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (plan_status, plan[0]))
+        else:
             # Adaptive cycle (R3): preserve this attempt, then start the
             # next personalized cycle — new lessons from latest misses,
             # old quiz deactivated but retained for history.
@@ -6410,6 +8001,7 @@ def submit_remedial_quiz_attempt(
             "new_cycle": new_cycle,
             "feedback": feedback,
         }
+        quiz_title = quiz[1] if quiz and len(quiz) > 1 else "Remedial retest"
     except Exception:
         try:
             conn.rollback()
@@ -6420,6 +8012,38 @@ def submit_remedial_quiz_attempt(
         try:
             conn.close()
         except sqlite3.Error:
+            pass
+    # Notification integration (post-commit, non-blocking)
+    try:
+        outcome = "passed" if result["passed"] else "did not pass"
+        dispatch_student_learning_event(
+            student_id, "quiz_result",
+            f"Remedial retest result: {quiz_title}",
+            f"Scored {result['score']}/{result['total_marks']} ({result['percentage']}%) - {outcome}.",
+            send_email=True,
+            event_key=f"remedial_attempt:{result['attempt_id']}",
+        )
+    except Exception:
+        pass
+    if result.get("topic_completed"):
+        try:
+            topic_label = None
+            try:
+                conn2 = get_connection()
+                row = conn2.execute("SELECT title FROM course_topics WHERE id=?", (topic_id,)).fetchone()
+                conn2.close()
+                if row and row[0]:
+                    topic_label = row[0]
+            except Exception:
+                pass
+            topic_label = topic_label or quiz_title
+            dispatch_student_learning_event(
+                student_id, "topic_completed",
+                f"Topic completed: {topic_label}",
+                f"You completed {topic_label} by passing the remedial retest ({result['percentage']}%).",
+                send_email=False,
+            )
+        except Exception:
             pass
     if result["passed"]:
         try:
@@ -6552,6 +8176,39 @@ def get_all_courses():
     return courses
 
 
+def get_featured_courses(limit: int = 6) -> list[dict]:
+    """Lightweight homepage query: published, active courses for display cards.
+
+    Selects only the columns the public homepage renders — no modules_json
+    parsing and no draft/inactive rows — so the landing page stays fast.
+    """
+    create_tables()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT c.id, c.title, c.category, c.level, c.duration,
+               c.description, c.icon
+        FROM courses c
+        WHERE c.is_active = 1 AND c.publication_status = 'published'
+        ORDER BY c.id ASC
+        LIMIT ?
+    """, (int(limit),))
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            "id": r[0],
+            "title": r[1],
+            "category": r[2],
+            "level": r[3],
+            "duration": r[4],
+            "description": r[5],
+            "icon": r[6],
+        }
+        for r in rows
+    ]
+
+
 def get_lesson_resources(course_id: int, student_id: int):
     create_tables()
     conn = get_connection()
@@ -6611,7 +8268,7 @@ def get_student_enrollments(student_id: int):
         for row in rows:
             modules = json.loads(row[7])
             completed_ids, _ = _read_module_progress(row[10])
-            progress_pct = _calculate_course_progress(
+            detail = _course_progress_detail(
                 cursor, student_id, row[0], modules, completed_ids
             )
             enrolled.append({
@@ -6624,7 +8281,11 @@ def get_student_enrollments(student_id: int):
                 "description": row[6],
                 "modules": modules,
                 "icon": row[8],
-                "progress_pct": progress_pct,
+                "progress_pct": detail["progress_pct"],
+                "topic_completed": detail["topic_completed"],
+                "topic_total": detail["topic_total"],
+                "module_completed": detail["module_completed"],
+                "module_total": detail["module_total"],
                 "completed_modules": completed_ids,
                 "last_accessed": row[11],
                 "course_type": row[12],
@@ -6658,13 +8319,17 @@ def enroll_student_in_course(student_id: int, course_id: int):
             raise PermissionError("This course is not currently open for enrollment.")
         if course[0] == "academic":
             cursor.execute("""
-                SELECT program_code, academic_year, semester_or_year
+                SELECT program_code
                 FROM student_academic_profiles WHERE student_id = ?
             """, (student_id,))
             profile = cursor.fetchone()
-            if not profile or tuple(profile) != tuple(course[1:4]):
+            if not profile or profile[0] != course[1]:
                 raise PermissionError(
-                    "This academic course does not match your program, session, and semester."
+                    "This academic course does not match your program."
+                )
+            if course[1] in ("BSc", "BA"):
+                raise PermissionError(
+                    "Discipline-specific access is not yet mapped for this programme."
                 )
         cursor.execute("""
             INSERT OR IGNORE INTO enrollments (
@@ -7102,7 +8767,8 @@ def save_diagnostic_quiz_attempt(
                 f"Scored {score}/{total} ({percentage}%)"
                 + (" — passed!" if score >= 9 else "")
                 + (" Badge earned!" if badge_awarded else ""),
-                send_email=False)  # view layer already emails guardians
+                send_email=True,
+                event_key=f"diagnostic_attempt:{attempt_id}")
         except Exception:
             pass
         return {
@@ -7130,14 +8796,26 @@ def get_student_recommendations(student_id: int):
     cursor = conn.cursor()
     cursor.execute("""
         SELECT title, category, priority, reason, action_link, created_at
-        FROM recommendations WHERE student_id = ? ORDER BY id DESC LIMIT 5
+        FROM recommendations WHERE student_id = ? ORDER BY id DESC
     """, (student_id,))
     rows = cursor.fetchall()
     conn.close()
+    # Dedupe by subject (category, falling back to title) keeping the latest
+    # record per subject; historical rows are preserved, never deleted.
+    seen = set()
+    deduped = []
+    for r in rows:
+        key = (r[1] or "").strip().casefold() or (r[0] or "").strip().casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(r)
+        if len(deduped) >= 5:
+            break
     return [{
         "title": r[0], "category": r[1], "priority": r[2], "reason": r[3],
         "action_link": r[4], "created_at": r[5]
-    } for r in rows]
+    } for r in deduped]
 
 
 # -------------------------------------------------------------
@@ -7434,6 +9112,61 @@ def authenticate_teacher(email: str, password: str):
             "experience_years": row[9],
         }
     return None
+
+
+def get_teacher_by_id(teacher_id: int):
+    """Fetch a teacher profile by id (session restore; same shape as
+    authenticate_teacher). Returns None when the account no longer exists."""
+    if type(teacher_id) is not int:
+        return None
+    conn = get_connection()
+    try:
+        row = conn.execute("""
+            SELECT id, name, email, department, avatar, created_at,
+                   profession, specialization, experience_years
+            FROM teachers WHERE id = ?
+        """, (teacher_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return {
+        "id": row[0], "name": row[1], "email": row[2],
+        "department": row[3], "avatar": row[4], "created_at": row[5],
+        "profession": row[6], "specialization": row[7],
+        "experience_years": row[8],
+    }
+
+
+def get_parent_session_by_id(parent_id: int):
+    """Fetch (parent_dict, student_dict) for session restore — same shapes as
+    authenticate_parent. Returns (None, None) if the link no longer exists."""
+    if type(parent_id) is not int:
+        return None, None
+    conn = get_connection()
+    try:
+        row = conn.execute("""
+            SELECT p.id, p.student_id, p.parent_name, p.parent_email, p.phone,
+                   s.name, s.email, s.goal, s.skill_level, s.streak_days,
+                   s.xp_points, s.avatar
+            FROM parents p
+            JOIN students s ON p.student_id = s.id
+            WHERE p.id = ?
+        """, (parent_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None, None
+    parent_dict = {
+        "id": row[0], "student_id": row[1], "parent_name": row[2],
+        "parent_email": row[3], "phone": row[4],
+    }
+    student_dict = {
+        "id": row[1], "name": row[5], "email": row[6], "goal": row[7],
+        "skill_level": row[8], "streak_days": row[9], "xp_points": row[10],
+        "avatar": row[11],
+    }
+    return parent_dict, student_dict
 
 
 def register_teacher(
@@ -8461,8 +10194,158 @@ def award_student_badge(student_id: int, badge_key: str, badge_name: str, badge_
 # CERTIFICATE CREDENTIALS & MASTERY
 # -------------------------------------------------------------
 
+def _certificate_approval_row(cursor, student_id: int, course_id: int):
+    try:
+        cursor.execute("""
+            SELECT id, exam_submission_id, approved_by_teacher_id, approval_note, approved_at
+            FROM certificate_approvals
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id))
+        return cursor.fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
+def get_certificate_approval_status(student_id: int, course_id: int) -> dict:
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT es.id, es.result, es.status, es.total_awarded, es.total_max, es.percentage
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            WHERE ep.course_id = ? AND es.student_id = ? AND es.status = 'approved'
+            ORDER BY es.id DESC LIMIT 1
+        """, (course_id, student_id))
+        exam = cursor.fetchone()
+        approval = _certificate_approval_row(cursor, student_id, course_id)
+        cursor.execute("SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?", (student_id, course_id))
+        cert = cursor.fetchone()
+        return {
+            "has_approved_pass": bool(exam and exam[1] == "PASS"),
+            "approved_exam_submission_id": exam[0] if exam else None,
+            "exam_result": exam[1] if exam else None,
+            "exam_total_awarded": exam[3] if exam else None,
+            "exam_total_max": exam[4] if exam else None,
+            "exam_percentage": exam[5] if exam else None,
+            "certificate_approved": approval is not None,
+            "certificate_approved_for_submission": int(approval[1]) if approval else None,
+            "certificate_approval_note": approval[3] if approval else None,
+            "certificate_approved_at": approval[4] if approval else None,
+            "certificate_approved_by_teacher_id": approval[2] if approval else None,
+            "certificate_code": cert[0] if cert else None,
+        }
+    finally:
+        conn.close()
+
+
+def approve_certificate_for_course(teacher_id: int, student_id: int, course_id: int, approval_note: str = "") -> dict:
+    """Separate teacher certificate approval step; issues certificate only after approval."""
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, title, course_type, program_code FROM courses WHERE id = ? AND is_active = 1", (course_id,))
+        course = cursor.fetchone()
+        if not course:
+            conn.rollback()
+            raise PermissionError("The course does not exist.")
+        _assert_teacher_can_manage_course(cursor, teacher_id, course[2], course_id)
+        cursor.execute("SELECT name FROM students WHERE id = ?", (student_id,))
+        student = cursor.fetchone()
+        if not student:
+            conn.rollback()
+            raise PermissionError("The student does not exist.")
+        cursor.execute("SELECT name FROM teachers WHERE id = ?", (teacher_id,))
+        teacher = cursor.fetchone()
+        teacher_name = teacher[0] if teacher else ""
+
+        cursor.execute("SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?", (student_id, course_id))
+        existing_cert = cursor.fetchone()
+        if existing_cert:
+            conn.rollback()
+            return {"already_issued": True, "certificate_code": existing_cert[0]}
+
+        cursor.execute("""
+            SELECT es.id, es.result
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            WHERE ep.course_id = ? AND es.student_id = ? AND es.status = 'approved'
+            ORDER BY es.id DESC LIMIT 1
+        """, (course_id, student_id))
+        exam = cursor.fetchone()
+        if not exam or exam[1] != "PASS":
+            conn.rollback()
+            raise PermissionError("Certificate approval requires a teacher-approved PASS exam result.")
+
+        note = str(approval_note or "").strip()
+        try:
+            cursor.execute("SELECT id, exam_submission_id FROM certificate_approvals WHERE student_id = ? AND course_id = ?", (student_id, course_id))
+            approval = cursor.fetchone()
+        except sqlite3.OperationalError:
+            conn.rollback()
+            raise PermissionError("Certificate approval is unavailable because the approval schema is missing. No certificate was issued.")
+
+        if not approval:
+            cursor.execute("""
+                INSERT INTO certificate_approvals
+                    (student_id, course_id, exam_submission_id, approved_by_teacher_id, approval_note)
+                VALUES (?, ?, ?, ?, ?)
+            """, (student_id, course_id, exam[0], teacher_id, note))
+        elif int(approval[1]) != int(exam[0]):
+            cursor.execute("""
+                UPDATE certificate_approvals
+                SET exam_submission_id = ?, approved_by_teacher_id = ?, approval_note = ?, approved_at = CURRENT_TIMESTAMP
+                WHERE student_id = ? AND course_id = ?
+            """, (exam[0], teacher_id, note, student_id, course_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    cert_code = issue_course_certificate(student_id, course_id)
+    if not cert_code:
+        raise PermissionError("Certificate was not issued. Ensure course completion and approved PASS exam requirements are met.")
+
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        msg = f"Your certificate for {course[1]} was approved by your teacher and is ready to view/download. Certificate code: {cert_code}."
+        if str(approval_note or "").strip():
+            msg += f" Note: {str(approval_note).strip()[:300]}"
+        _insert_notification(cursor, student_id, "certificate_approved", "Certificate approved", msg)
+        _fanout_parent_notifications(
+            cursor, student_id, "certificate_approved",
+            f"{student[0]}'s certificate approved: {course[1]}",
+            msg,
+        )
+        _insert_admin_notification(cursor, "certificate_approved", f"Certificate approved: {course[1]}",
+            f"Teacher approved certificate for {student[0]} in {course[1]} ({cert_code}).",
+            actor_type="teacher", actor_name=teacher_name, related_student_id=student_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    try:
+        from utils.notification_dispatch import notify_parents_post_commit
+        notify_parents_post_commit(
+            student_id, "certificate_approved",
+            f"{student[0]}'s certificate approved: {course[1]}", msg)
+    except Exception:
+        pass
+    return {"already_issued": False, "certificate_code": cert_code, "approved_exam_submission_id": exam[0]}
+
+
 def issue_course_certificate(student_id: int, course_id: int, grade_honors: str = "High Honors Distinction (100% Mastery)"):
-    """Issue a certificate only when the current course completion criteria are met."""
+    """Issue certificate only after completion + approved PASS + separate teacher certificate approval."""
     import random
     import hashlib
     create_tables()
@@ -8471,30 +10354,39 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
 
-        cursor.execute(
-            "SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?",
-            (student_id, course_id),
-        )
+        cursor.execute("SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?", (student_id, course_id))
         existing = cursor.fetchone()
         if existing:
             conn.rollback()
             return existing[0]
 
         cursor.execute("""
-            SELECT slug, title, completion_pct_required, quiz_pass_pct_required
+            SELECT slug, title, completion_pct_required, quiz_pass_pct_required, course_type, modules_json
             FROM courses WHERE id = ?
         """, (course_id,))
         course = cursor.fetchone()
         if not course:
             raise ValueError("The course does not exist.")
         cursor.execute("""
-            SELECT progress_pct FROM enrollments
+            SELECT progress_pct, completed_modules FROM enrollments
             WHERE student_id = ? AND course_id = ?
         """, (student_id, course_id))
         enrollment = cursor.fetchone()
-        if not enrollment or enrollment[0] < course[2]:
+        if not enrollment:
             conn.rollback()
             return None
+        _topic_details = _course_topic_completion_details(
+            cursor, student_id, course_id)
+        if _topic_details["total_topics"] > 0:
+            # Topic-driven courses (academic/skill): every active topic must
+            # be mastered — mirrors get_course_completion_status eligibility.
+            if not _topic_details["all_topics_passed"]:
+                conn.rollback()
+                return None
+        else:
+            if (enrollment[0] or 0) < course[2]:
+                conn.rollback()
+                return None
 
         if course[3]:
             cursor.execute("""
@@ -8519,6 +10411,26 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
                     conn.rollback()
                     return None
 
+        cursor.execute("SELECT id FROM exam_papers WHERE course_id = ? AND status = 'published' ORDER BY id DESC LIMIT 1", (course_id,))
+        exam_paper = cursor.fetchone()
+        if not exam_paper:
+            conn.rollback()
+            return None
+        cursor.execute("""
+            SELECT id, result FROM exam_submissions
+            WHERE paper_id = ? AND student_id = ? AND status = 'approved'
+            ORDER BY id DESC LIMIT 1
+        """, (exam_paper[0], student_id))
+        exam_result = cursor.fetchone()
+        if not exam_result or exam_result[1] != "PASS":
+            conn.rollback()
+            return None
+
+        approval = _certificate_approval_row(cursor, student_id, course_id)
+        if not approval or int(approval[1]) != int(exam_result[0]):
+            conn.rollback()
+            return None
+
         slug_code = course[0].replace("-", "")[:4].upper()
         cert_code = f"LAI-2026-{slug_code}-{random.randint(1000, 9999)}"
         raw_sig = f"LearnAI:{student_id}:{course_id}:{cert_code}:Verified"
@@ -8532,10 +10444,7 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
             ) VALUES (?, ?, ?, ?, ?, ?)
         """, (student_id, course_id, cert_code, issue_date, grade_honors, verification_hash))
         if cursor.rowcount != 1:
-            cursor.execute(
-                "SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?",
-                (student_id, course_id),
-            )
+            cursor.execute("SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?", (student_id, course_id))
             existing = cursor.fetchone()
             conn.rollback()
             return existing[0] if existing else None
@@ -8547,22 +10456,17 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
         conn.close()
 
     try:
+        # Certificate approved is the canonical parent-email milestone;
+        # issue dispatch keeps in-app/audit records without duplicate email.
         dispatch_student_learning_event(
             student_id, "certificate_issued",
             f"Certificate issued: {course[1]}",
-            f"Certificate {cert_code} for {course[1]} "
-            f"({grade_honors}).",
-            send_email=True)
+            f"Certificate {cert_code} for {course[1]} ({grade_honors}).",
+            send_email=False)
     except Exception:
         pass
 
-    award_student_badge(
-        student_id,
-        f"cert_{course_id}",
-        f"{course[1]} Graduate",
-        "🎓",
-        f"Successfully completed all modules of {course[1]}",
-    )
+    award_student_badge(student_id, f"cert_{course_id}", f"{course[1]} Graduate", "🎓", f"Successfully completed all modules of {course[1]}")
     add_student_xp(student_id, 150)
     return cert_code
 
@@ -8575,7 +10479,32 @@ def get_student_certificates(student_id: int):
     cursor.execute("""
         SELECT cert.id, cert.certificate_code, cert.issue_date, cert.grade_honors,
                cert.verification_hash, c.id, c.title, c.category, c.level, c.duration, c.icon,
-               s.name, s.email
+               s.name, s.email,
+               (SELECT es.total_awarded FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.total_max FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.percentage FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.result FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.approved_at FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1)
         FROM certificates cert
         JOIN courses c ON cert.course_id = c.id
         JOIN students s ON cert.student_id = s.id
@@ -8600,7 +10529,12 @@ def get_student_certificates(student_id: int):
             "duration": r[9],
             "icon": r[10],
             "student_name": r[11],
-            "student_email": r[12]
+            "student_email": r[12],
+            "exam_total_awarded": r[13],
+            "exam_total_max": r[14],
+            "exam_percentage": r[15],
+            "exam_result": r[16],
+            "exam_approved_at": r[17],
         })
     return certs
 
@@ -8613,7 +10547,32 @@ def get_certificate_by_code(cert_code: str):
     cursor.execute("""
         SELECT cert.id, cert.certificate_code, cert.issue_date, cert.grade_honors,
                cert.verification_hash, c.id, c.title, c.category, c.level, c.duration, c.icon,
-               s.name, s.email
+               s.name, s.email,
+               (SELECT es.total_awarded FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.total_max FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.percentage FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.result FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1),
+               (SELECT es.approved_at FROM exam_submissions es
+                JOIN exam_papers ep ON ep.id = es.paper_id
+                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
+                  AND es.status = 'approved'
+                ORDER BY es.id DESC LIMIT 1)
         FROM certificates cert
         JOIN courses c ON cert.course_id = c.id
         JOIN students s ON cert.student_id = s.id
@@ -8636,7 +10595,12 @@ def get_certificate_by_code(cert_code: str):
         "duration": r[9],
         "icon": r[10],
         "student_name": r[11],
-        "student_email": r[12]
+        "student_email": r[12],
+        "exam_total_awarded": r[13],
+        "exam_total_max": r[14],
+        "exam_percentage": r[15],
+        "exam_result": r[16],
+        "exam_approved_at": r[17],
     }
 
 # -------------------------------------------------------------
@@ -8981,6 +10945,19 @@ def set_paper_status(paper_id: int, teacher_id: int, status: str):
 # ---------------------------------------------------------------------------
 
 EXAM_TOTAL_MARKS = 70
+EXAM_QUESTION_COUNT = 35
+EXAM_QUESTION_MARKS = 2
+EXAM_LEGACY_PAPER_ID = 1
+EXAM_LEGACY_COURSE_ID = 39193
+
+
+def _is_final_exam_manager(teacher_id: int) -> bool:
+    """True if teacher_id is configured as a temporary global Final Exam
+    manager via LEARNAI_FINAL_EXAM_MANAGER_IDS (comma-separated IDs).
+    Exam-scoped only — grants no course/assignment/student privileges."""
+    raw = get_config_value("LEARNAI_FINAL_EXAM_MANAGER_IDS")
+    return str(teacher_id) in {
+        t.strip() for t in raw.split(",") if t.strip()}
 
 
 def _assert_exam_teacher(cursor, teacher_id: int, paper_id: int):
@@ -8993,56 +10970,93 @@ def _assert_exam_teacher(cursor, teacher_id: int, paper_id: int):
     row = cursor.fetchone()
     if not row:
         raise PermissionError("The exam paper does not exist.")
+    if _is_final_exam_manager(teacher_id):
+        return row
     _assert_teacher_can_manage_course(cursor, teacher_id, row[2], row[0])
     return row
 
 
 def _validate_exam_questions(questions):
-    """Validate exam question dicts. Marks must be positive ints; MCQs need
-    >=2 options and an answer key; short/long need a model_answer."""
-    if not isinstance(questions, list) or not questions:
-        raise ValueError("At least one question is required.")
+    """Strict validation for every newly created or edited Final Exam paper."""
+    if not isinstance(questions, list):
+        raise ValueError("Final exam questions must be a list.")
+    if len(questions) != EXAM_QUESTION_COUNT:
+        raise ValueError(
+            f"Final exam papers must contain exactly {EXAM_QUESTION_COUNT} questions.")
     clean = []
     for q in questions:
         if not isinstance(q, dict):
             raise ValueError("Each question must be an object.")
         qtype = q.get("qtype")
-        if qtype not in ("mcq", "short", "long"):
-            raise ValueError("Question type must be mcq, short or long.")
+        if qtype != "mcq":
+            raise ValueError(
+                "Final exam papers must contain only MCQ questions; "
+                "short, long and descriptive questions are not allowed.")
         prompt = str(q.get("prompt") or "").strip()
         if not prompt:
             raise ValueError("Every question needs a prompt.")
-        marks = q.get("marks", 1)
-        if not isinstance(marks, int) or marks <= 0:
-            raise ValueError("Marks must be a positive whole number.")
-        options_json = None
+        marks = q.get("marks")
+        if isinstance(marks, bool) or not isinstance(marks, int) or marks != EXAM_QUESTION_MARKS:
+            raise ValueError(
+                f"Every Final exam MCQ must have exactly {EXAM_QUESTION_MARKS} marks.")
+        options = q.get("options")
+        if not isinstance(options, list) or len(options) != 4:
+            raise ValueError("Every MCQ must have exactly four options: A, B, C, D.")
+        clean_options = []
+        for option in options:
+            if not isinstance(option, str) or not option.strip():
+                raise ValueError("Every MCQ option must be a non-empty string.")
+            clean_options.append(option.strip())
+        normalized = {o.lower() for o in clean_options}
+        if len(normalized) != len(clean_options):
+            raise ValueError(
+                "Every MCQ must have four unique options; duplicate options are not allowed.")
         answer_key = q.get("answer_key")
-        model_answer = q.get("model_answer")
-        marking_guide = q.get("marking_guide")
-        if qtype == "mcq":
-            options = q.get("options")
-            if not isinstance(options, list) or len(options) < 2:
-                raise ValueError("MCQ questions need at least two options.")
-            options_json = json.dumps([str(o) for o in options])
-            if answer_key is None or str(answer_key).strip() == "":
-                raise ValueError("MCQ questions need an answer key.")
-            answer_key = str(answer_key).strip()[:4]
-        else:
-            if not model_answer or not str(model_answer).strip():
-                raise ValueError("Short/long questions need a model answer.")
-            model_answer = str(model_answer).strip()
+        if not isinstance(answer_key, str) or not re.fullmatch(
+                r"[A-D]", answer_key.strip().upper()):
+            raise ValueError(
+                "Every MCQ must have exactly one correct answer: A, B, C, or D.")
         clean.append({
             "qtype": qtype,
             "prompt": prompt,
-            "options_json": options_json,
-            "answer_key": answer_key,
-            "model_answer": model_answer,
+            "options_json": json.dumps(clean_options),
+            "answer_key": answer_key.strip().upper(),
+            "model_answer": None,
             "marking_guide": (
-                str(marking_guide).strip() if marking_guide else None),
-            "marks": marks,
+                str(q["marking_guide"]).strip() if q.get("marking_guide") else None),
+            "marks": EXAM_QUESTION_MARKS,
             "chapter_id": q.get("chapter_id"),
             "topic_id": q.get("topic_id"),
         })
+    return clean
+
+
+def _is_legacy_exam_paper(cursor, paper_id: int) -> bool:
+    """Paper #1 is the only grandfathered mixed-format Final Exam."""
+    cursor.execute(
+        "SELECT id, course_id FROM exam_papers WHERE id = ?", (paper_id,))
+    row = cursor.fetchone()
+    return bool(row and row[0] == EXAM_LEGACY_PAPER_ID
+                and row[1] == EXAM_LEGACY_COURSE_ID)
+
+
+def _validate_exam_paper_rows(cursor, paper_id: int):
+    """Validate all database rows for a new paper, with Paper #1 legacy exception."""
+    if _is_legacy_exam_paper(cursor, paper_id):
+        return
+    rows = _exam_questions_rows(cursor, paper_id)
+    _validate_exam_questions(rows)
+    if sum(int(q["marks"]) for q in rows) != EXAM_TOTAL_MARKS:
+        raise ValueError(
+            f"Final exam papers must total exactly {EXAM_TOTAL_MARKS} marks.")
+
+
+def validate_final_exam_paper(questions):
+    """Public strict validator for callers and tests."""
+    clean = _validate_exam_questions(questions)
+    if sum(q["marks"] for q in clean) != EXAM_TOTAL_MARKS:
+        raise ValueError(
+            f"Final exam papers must total exactly {EXAM_TOTAL_MARKS} marks.")
     return clean
 
 
@@ -9082,7 +11096,8 @@ def create_exam_paper_draft(teacher_id: int, course_id: int, title: str,
     try:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        _assert_teacher_can_manage_course(cursor, teacher_id, None, course_id)
+        if not _is_final_exam_manager(teacher_id):
+            _assert_teacher_can_manage_course(cursor, teacher_id, None, course_id)
         cursor.execute("""
             INSERT INTO exam_papers
                 (teacher_id, course_id, title, status, total_marks, generated_by)
@@ -9109,21 +11124,40 @@ def create_exam_paper_draft(teacher_id: int, course_id: int, title: str,
 
 
 def get_exam_papers_for_teacher(teacher_id: int):
-    """List Final Exam papers created by this teacher with question counts."""
+    """List Final Exam papers visible to this teacher: own papers, papers
+    for permission-granted courses, or all papers for a configured global
+    Final Exam manager. Question counts included."""
     create_tables()
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT p.id, p.course_id, c.title, p.title, p.status, p.total_marks,
-               p.generated_by, p.created_at, p.updated_at,
-               COUNT(q.id)
-        FROM exam_papers p
-        JOIN courses c ON c.id = p.course_id
-        LEFT JOIN exam_questions q ON q.paper_id = p.id
-        WHERE p.teacher_id = ?
-        GROUP BY p.id
-        ORDER BY p.id DESC
-    """, (teacher_id,))
+    if _is_final_exam_manager(teacher_id):
+        cursor.execute("""
+            SELECT p.id, p.course_id, c.title, p.title, p.status, p.total_marks,
+                   p.generated_by, p.created_at, p.updated_at,
+                   COUNT(q.id)
+            FROM exam_papers p
+            JOIN courses c ON c.id = p.course_id
+            LEFT JOIN exam_questions q ON q.paper_id = p.id
+            GROUP BY p.id
+            ORDER BY p.id DESC
+        """)
+    else:
+        cursor.execute("""
+            SELECT p.id, p.course_id, c.title, p.title, p.status, p.total_marks,
+                   p.generated_by, p.created_at, p.updated_at,
+                   COUNT(q.id)
+            FROM exam_papers p
+            JOIN courses c ON c.id = p.course_id
+            LEFT JOIN exam_questions q ON q.paper_id = p.id
+            WHERE p.teacher_id = ?
+               OR EXISTS (
+                   SELECT 1 FROM teacher_course_permissions permission
+                   WHERE permission.teacher_id = ?
+                     AND permission.course_id = p.course_id
+               )
+            GROUP BY p.id
+            ORDER BY p.id DESC
+        """, (teacher_id, teacher_id))
     rows = cursor.fetchall()
     conn.close()
     return [{
@@ -9167,8 +11201,8 @@ def update_exam_question(question_id: int, teacher_id: int, **fields):
     updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
     if not updates:
         return False
-    if "qtype" in updates and updates["qtype"] not in ("mcq", "short", "long"):
-        raise ValueError("Question type must be mcq, short or long.")
+    if "qtype" in updates and updates["qtype"] != "mcq":
+        raise ValueError("Final exam questions must remain MCQ; qtype cannot be changed.")
     if "marks" in updates and (
             not isinstance(updates["marks"], int) or updates["marks"] <= 0):
         raise ValueError("Marks must be a positive whole number.")
@@ -9217,6 +11251,7 @@ def update_exam_question(question_id: int, teacher_id: int, **fields):
         cursor.execute(
             f"UPDATE exam_questions SET {', '.join(sets)} WHERE id = ?", params)
         _refresh_exam_paper_marks(cursor, row[0])
+        _validate_exam_paper_rows(cursor, row[0])
         conn.commit()
         return True
     except Exception:
@@ -9243,6 +11278,7 @@ def delete_exam_question(question_id: int, teacher_id: int):
         _assert_exam_teacher(cursor, teacher_id, row[0])
         cursor.execute("DELETE FROM exam_questions WHERE id = ?", (question_id,))
         _refresh_exam_paper_marks(cursor, row[0])
+        _validate_exam_paper_rows(cursor, row[0])
         conn.commit()
         return True
     except Exception:
@@ -9254,12 +11290,34 @@ def delete_exam_question(question_id: int, teacher_id: int):
 
 def add_exam_question(paper_id: int, teacher_id: int, question: dict):
     """Append a manually authored question to an existing exam paper."""
-    clean = _validate_exam_questions([question])[0]
+    clean = dict(question)
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         _assert_exam_teacher(cursor, teacher_id, paper_id)
+        if not _is_legacy_exam_paper(cursor, paper_id):
+            existing = _exam_questions_rows(cursor, paper_id)
+            if len(existing) >= EXAM_QUESTION_COUNT:
+                raise ValueError(
+                    "A Final exam already has exactly 35 questions; "
+                    "delete or edit a question instead of adding another.")
+            candidate = existing + [clean]
+            clean_rows = _validate_exam_questions(candidate)
+            clean = clean_rows[-1]
+            clean["options_json"] = clean["options_json"]
+        else:
+            clean = {
+                "chapter_id": clean.get("chapter_id"),
+                "topic_id": clean.get("topic_id"),
+                "qtype": clean.get("qtype"),
+                "prompt": str(clean.get("prompt") or "").strip(),
+                "options_json": json.dumps(clean.get("options") or []),
+                "answer_key": clean.get("answer_key"),
+                "model_answer": clean.get("model_answer"),
+                "marking_guide": clean.get("marking_guide"),
+                "marks": clean.get("marks"),
+            }
         cursor.execute(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM exam_questions "
             "WHERE paper_id = ?", (paper_id,))
@@ -9273,6 +11331,7 @@ def add_exam_question(paper_id: int, teacher_id: int, question: dict):
               clean["prompt"], clean["options_json"], clean["answer_key"],
               clean["model_answer"], clean["marking_guide"], clean["marks"], pos))
         _refresh_exam_paper_marks(cursor, paper_id)
+        _validate_exam_paper_rows(cursor, paper_id)
         conn.commit()
         return True
     except Exception:
@@ -9294,6 +11353,9 @@ def set_exam_paper_status(paper_id: int, teacher_id: int, status: str):
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         paper = _assert_exam_teacher(cursor, teacher_id, paper_id)
+        legacy_paper = _is_legacy_exam_paper(cursor, paper_id)
+        if status in ("approved", "published") and not legacy_paper:
+            _validate_exam_paper_rows(cursor, paper_id)
         if status == "published":
             cursor.execute(
                 "SELECT status FROM exam_papers WHERE id = ?",
@@ -9307,7 +11369,8 @@ def set_exam_paper_status(paper_id: int, teacher_id: int, status: str):
             cursor.execute(
                 "SELECT COUNT(*) FROM exam_questions WHERE paper_id = ?",
                 (paper_id,))
-            if cursor.fetchone()[0] == 0 or total != EXAM_TOTAL_MARKS:
+            if not legacy_paper and (
+                    cursor.fetchone()[0] == 0 or total != EXAM_TOTAL_MARKS):
                 raise ValueError(
                     f"An exam paper can only be published with exactly "
                     f"{EXAM_TOTAL_MARKS} marks and at least one question.")
@@ -9374,6 +11437,12 @@ def get_published_exam_for_student(student_id: int, course_id: int):
         """, (student_id, course_id))
         if not cursor.fetchone():
             raise PermissionError("This course is unavailable to the student.")
+        # Server-side eligibility is enforced here too — an enrolled student
+        # who has not completed every topic must not receive the paper.
+        eligibility = _exam_eligibility_for_submission(
+            cursor, student_id, course_id)
+        if not eligibility.get("eligible"):
+            return None
         paper = get_published_exam_for_course(course_id)
         if not paper:
             return None
@@ -9386,63 +11455,197 @@ def get_published_exam_for_student(student_id: int, course_id: int):
         conn.close()
 
 
-def exam_course_eligible(student_id: int, course_id: int):
-    """Server-side Final Exam eligibility for a student+course.
+def _course_topic_completion_details(cursor, student_id: int, course_id: int) -> dict:
+    """Server-side topic/resource/quiz completion details for Final Exam gating.
 
-    Topic-based courses (academic/skill with active course_topics): every
-    active topic must be completed in topic_progress.
-    Legacy/module courses (no active topics): enrollment progress must meet
-    the course's completion_pct_required — same rule certificates use.
-    Returns a dict; never raises for ineligibility (only for bad identities).
+    A topic counts as passed only when topic_progress.completed is true. Topic
+    completion is written only by the mastery path (quiz pass >= 80% / stricter
+    teacher threshold), so this implies sequential unlock and quiz mastery.
+    Resource completion is also reported explicitly because the workflow requires
+    every required resource to be completed before the final exam opens.
     """
-    create_tables()
+    cursor.execute("""
+        SELECT t.id, t.title, ch.title, ch.position, t.position
+        FROM course_topics t
+        JOIN course_chapters ch ON ch.id = t.chapter_id
+        WHERE ch.course_id = ? AND ch.is_active = 1 AND t.is_active = 1
+        ORDER BY ch.position, ch.id, t.position, t.id
+    """, (course_id,))
+    topics = cursor.fetchall()
+    total_topics = len(topics)
+    if total_topics == 0:
+        return {
+            "total_topics": 0,
+            "completed_topics": 0,
+            "all_topics_passed": True,
+            "remaining_topics": [],
+            "remaining_count": 0,
+        }
+
+    cursor.execute("""
+        SELECT id FROM enrollments
+        WHERE student_id = ? AND course_id = ?
+    """, (student_id, course_id))
+    enrollment_row = cursor.fetchone()
+    enrollment_id = enrollment_row[0] if enrollment_row else None
+
+    remaining = []
+    completed_topics = 0
+    for topic_id, topic_title, chapter_title, _ch_pos, _t_pos in topics:
+        cursor.execute("""
+            SELECT completed FROM topic_progress
+            WHERE student_id = ? AND topic_id = ?
+        """, (student_id, topic_id))
+        progress = cursor.fetchone()
+        topic_passed = bool(progress and progress[0])
+
+        resource_status = get_topic_resource_category_status(
+            student_id, enrollment_id, topic_id
+        ) if enrollment_id else {
+            "all_required_completed": False,
+            "missing_categories": list(REQUIRED_RESOURCE_CATEGORIES),
+            "incomplete_categories": [],
+        }
+        missing_resources = list(resource_status.get("missing_categories") or [])
+        incomplete_resources = list(resource_status.get("incomplete_categories") or [])
+        resources_complete = bool(resource_status.get("all_required_completed"))
+
+        cursor.execute("""
+            SELECT 1 FROM topic_quizzes q
+            WHERE q.topic_id = ? AND q.is_active = 1
+              AND EXISTS (SELECT 1 FROM topic_quiz_questions qq WHERE qq.quiz_id = q.id)
+        """, (topic_id,))
+        has_quiz = cursor.fetchone() is not None
+
+        reasons = []
+        if missing_resources:
+            reasons.append(
+                "missing required resources: " + ", ".join(missing_resources)
+            )
+        if incomplete_resources:
+            reasons.append(
+                "complete required resources: " + ", ".join(incomplete_resources)
+            )
+        if has_quiz and not topic_passed:
+            reasons.append("pass topic quiz (minimum 8/10)")
+        elif not has_quiz and not topic_passed:
+            reasons.append("complete topic")
+
+        # Final exam requires every topic passed/completed in sequence.
+        # Quiz-gated topics can only be passed after required resources are complete.
+        # Manual-completion topics (no active quiz) may have no configured resources.
+        if topic_passed:
+            completed_topics += 1
+            continue
+
+        remaining.append({
+            "topic_id": topic_id,
+            "topic_title": topic_title,
+            "chapter_title": chapter_title,
+            "topic_passed": topic_passed,
+            "has_quiz": has_quiz,
+            "resources_complete": resources_complete,
+            "missing_resource_categories": missing_resources,
+            "incomplete_resource_categories": incomplete_resources,
+            "reason": "; ".join(reasons) if reasons else "topic not completed",
+        })
+
+    return {
+        "total_topics": total_topics,
+        "completed_topics": completed_topics,
+        "all_topics_passed": completed_topics == total_topics and not remaining,
+        "remaining_topics": remaining,
+        "remaining_count": len(remaining),
+    }
+
+
+def get_course_completion_status(student_id: int, course_id: int) -> dict:
+    """Server-side course-completion/final-exam gate status for one student+course.
+
+    Includes exact remaining topics/resources and the published exam mapping for
+    the requested course only. No UI/session state is trusted.
+    """
     conn = get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT c.id, c.title, c.course_type, c.completion_pct_required,
-                   c.is_active, c.publication_status,
-                   e.progress_pct
+                   c.is_active, c.publication_status, e.progress_pct
             FROM courses c
             JOIN enrollments e ON e.course_id = c.id AND e.student_id = ?
             WHERE c.id = ?
         """, (student_id, course_id))
         row = cursor.fetchone()
         if not row:
-            return {"eligible": False, "reason": "not_enrolled"}
+            return {
+                "eligible": False,
+                "reason": "not_enrolled",
+                "total_topics": 0,
+                "completed_topics": 0,
+                "remaining_topics": [],
+                "remaining_count": 0,
+                "all_topics_passed": False,
+                "exam_paper": None,
+                "course": None,
+            }
         course = {
             "id": row[0], "title": row[1], "course_type": row[2],
             "completion_pct_required": row[3], "is_active": row[4],
             "publication_status": row[5], "progress_pct": row[6],
         }
-        if not course["is_active"] or course["publication_status"] != "published":
-            return {"eligible": False, "reason": "course_unavailable",
-                    "course": course}
+
         cursor.execute("""
-            SELECT COUNT(DISTINCT t.id)
-            FROM course_topics t
-            JOIN course_chapters ch ON ch.id = t.chapter_id
-            WHERE ch.course_id = ? AND ch.is_active = 1 AND t.is_active = 1
+            SELECT id, title, status, total_marks, duration_minutes
+            FROM exam_papers
+            WHERE course_id = ? AND status = 'published'
+            ORDER BY id DESC LIMIT 1
         """, (course_id,))
-        total_topics = int(cursor.fetchone()[0])
-        if total_topics:
-            cursor.execute("""
-                SELECT COUNT(DISTINCT t.id)
-                FROM course_topics t
-                JOIN course_chapters ch ON ch.id = t.chapter_id
-                JOIN topic_progress tp ON tp.topic_id = t.id
-                    AND tp.student_id = ? AND tp.completed = 1
-                WHERE ch.course_id = ? AND ch.is_active = 1 AND t.is_active = 1
-            """, (student_id, course_id))
-            completed = int(cursor.fetchone()[0])
-            eligible = completed == total_topics
+        paper_row = cursor.fetchone()
+        exam_paper = None
+        if paper_row:
+            exam_paper = {
+                "id": paper_row[0],
+                "title": paper_row[1],
+                "status": paper_row[2],
+                "total_marks": paper_row[3],
+                "duration_minutes": paper_row[4],
+                "course_id": course_id,
+            }
+
+        if not course["is_active"] or course["publication_status"] != "published":
             return {
+                "eligible": False,
+                "reason": "course_unavailable",
+                "course": course,
+                "total_topics": 0,
+                "completed_topics": 0,
+                "remaining_topics": [],
+                "remaining_count": 0,
+                "all_topics_passed": False,
+                "exam_paper": exam_paper,
+            }
+
+        details = _course_topic_completion_details(cursor, student_id, course_id)
+        total_topics = details["total_topics"]
+        completed_topics = details["completed_topics"]
+        remaining_topics = details["remaining_topics"]
+
+        if total_topics > 0:
+            eligible = details["all_topics_passed"]
+            reason = "" if eligible else "topics_incomplete"
+            result = {
                 "eligible": eligible,
-                "reason": "" if eligible else "topics_incomplete",
+                "reason": reason,
                 "course": course,
                 "total_topics": total_topics,
-                "completed_topics": completed,
+                "completed_topics": completed_topics,
+                "remaining_topics": remaining_topics,
+                "remaining_count": details["remaining_count"],
+                "all_topics_passed": details["all_topics_passed"],
+                "exam_paper": exam_paper,
             }
+            return result
+
         eligible = (course["progress_pct"] or 0) >= course["completion_pct_required"]
         return {
             "eligible": eligible,
@@ -9450,11 +11653,1286 @@ def exam_course_eligible(student_id: int, course_id: int):
             "course": course,
             "total_topics": 0,
             "completed_topics": 0,
+            "remaining_topics": [],
+            "remaining_count": 0,
+            "all_topics_passed": eligible,
             "progress_pct": course["progress_pct"],
             "completion_pct_required": course["completion_pct_required"],
+            "exam_paper": exam_paper,
         }
     finally:
         conn.close()
+
+
+def exam_course_eligible(student_id: int, course_id: int):
+    """Server-side Final Exam eligibility for a student+course.
+
+    Topic-based courses (academic/skill with active course_topics): every
+    active topic must be completed in topic_progress.
+    Legacy/module courses (no active topics): enrollment progress must meet
+    the course's completion_pct_required â€” same rule certificates use.
+    Returns a dict; never raises for ineligibility (only for bad identities).
+    """
+    status = get_course_completion_status(student_id, course_id)
+    # Preserve legacy keys used by existing callers/tests.
+    result = {
+        "eligible": bool(status.get("eligible")),
+        "reason": status.get("reason", ""),
+    }
+    if status.get("course") is not None:
+        result["course"] = status["course"]
+    for key in ("total_topics", "completed_topics", "progress_pct",
+                "completion_pct_required", "remaining_topics", "remaining_count",
+                "all_topics_passed", "exam_paper"):
+        if key in status:
+            result[key] = status[key]
+    return result
+
+
+# -------------------------------------------------------------
+# FINAL EXAM ATTEMPTS, AI SUGGESTIONS & TEACHER APPROVAL
+# -------------------------------------------------------------
+
+EXAM_PASS_MARKS = 40.0
+
+
+def _exam_for_student_submission(cursor, paper_id: int, student_id: int):
+    cursor.execute("""
+        SELECT p.id, p.course_id, p.title, p.status, p.total_marks,
+               c.title, c.is_active, c.publication_status, p.duration_minutes
+        FROM exam_papers p
+        JOIN courses c ON c.id = p.course_id
+        JOIN enrollments e ON e.course_id = p.course_id AND e.student_id = ?
+        WHERE p.id = ? AND p.status = 'published'
+          AND c.is_active = 1 AND c.publication_status = 'published'
+    """, (student_id, paper_id))
+    row = cursor.fetchone()
+    if not row:
+        raise PermissionError("This Final Exam is not available to you.")
+    return row
+
+
+def _exam_questions_for_eval(cursor, paper_id: int):
+    return _exam_questions_rows(cursor, paper_id)
+
+
+def _exam_eligibility_for_submission(cursor, student_id: int, course_id: int):
+    cursor.execute("""
+        SELECT c.id, c.title, c.course_type, c.completion_pct_required,
+               c.is_active, c.publication_status, e.progress_pct
+        FROM courses c
+        JOIN enrollments e ON e.course_id = c.id AND e.student_id = ?
+        WHERE c.id = ?
+    """, (student_id, course_id))
+    row = cursor.fetchone()
+    if not row:
+        return {"eligible": False, "reason": "not_enrolled"}
+    course = {
+        "id": row[0], "title": row[1], "course_type": row[2],
+        "completion_pct_required": row[3], "is_active": row[4],
+        "publication_status": row[5], "progress_pct": row[6],
+    }
+    if not course["is_active"] or course["publication_status"] != "published":
+        return {"eligible": False, "reason": "course_unavailable", "course": course}
+    details = _course_topic_completion_details(cursor, student_id, course_id)
+    total_topics = details["total_topics"]
+    if total_topics > 0:
+        eligible = details["all_topics_passed"]
+        return {
+            "eligible": eligible,
+            "reason": "" if eligible else "topics_incomplete",
+            "course": course,
+            "total_topics": total_topics,
+            "completed_topics": details["completed_topics"],
+            "remaining_topics": details["remaining_topics"],
+            "remaining_count": details["remaining_count"],
+            "all_topics_passed": details["all_topics_passed"],
+        }
+    eligible = (course["progress_pct"] or 0) >= course["completion_pct_required"]
+    return {
+        "eligible": eligible,
+        "reason": "" if eligible else "course_incomplete",
+        "course": course,
+        "total_topics": 0,
+        "completed_topics": 0,
+        "progress_pct": course["progress_pct"],
+        "completion_pct_required": course["completion_pct_required"],
+        "remaining_topics": [],
+        "remaining_count": 0,
+        "all_topics_passed": eligible,
+    }
+
+
+def _exam_next_attempt(cursor, student_id: int, paper_id: int):
+    """Resolve the next attempt number and any retake authorization.
+
+    Returns (attempt_no, retake_auth_id_or_None). Raises PermissionError
+    with the same messages submit_exam_attempt uses when a new attempt is
+    not permitted.
+    """
+    cursor.execute("""
+        SELECT id, attempt_no, status FROM exam_submissions
+        WHERE paper_id = ? AND student_id = ?
+        ORDER BY attempt_no DESC, id DESC LIMIT 1
+    """, (paper_id, student_id))
+    latest = cursor.fetchone()
+    if latest is None:
+        return 1, None
+    if latest[2] != "approved":
+        raise PermissionError(
+            "Your previous Final Exam attempt is still under "
+            "review. A retake is only possible after the teacher "
+            "approves the result and authorizes a retake."
+        )
+    cursor.execute("""
+        SELECT id FROM exam_retake_authorizations
+        WHERE paper_id = ? AND student_id = ?
+          AND consumed_submission_id IS NULL
+    """, (paper_id, student_id))
+    auth = cursor.fetchone()
+    if not auth:
+        raise PermissionError(
+            "A retake of this Final Exam requires explicit teacher "
+            "authorization."
+        )
+    return int(latest[1]) + 1, auth[0]
+
+
+_EXAM_DEADLINE_GRACE_SECONDS = 120
+_EXAM_ANSWER_MAX_CHARS = 20000
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_str(value: datetime) -> str:
+    return value.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_utc(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def get_or_create_exam_draft(student_id: int, paper_id: int):
+    """Return the student's active timed-session draft for the next attempt.
+
+    Creates the draft (started_at/deadline) on first use so a page refresh
+    never resets the timer. Applies the exact same enrollment, eligibility
+    and retake-authorization rules as submit_exam_attempt.
+    """
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        paper = _exam_for_student_submission(cursor, paper_id, student_id)
+        course_id = paper[1]
+        eligibility = _exam_eligibility_for_submission(
+            cursor, student_id, course_id)
+        if not eligibility.get("eligible"):
+            conn.rollback()
+            raise PermissionError(
+                "You must complete the course requirements before sitting "
+                "the Final Exam."
+            )
+        attempt_no, _auth = _exam_next_attempt(cursor, student_id, paper_id)
+        cursor.execute("""
+            SELECT id, attempt_no, started_at, deadline,
+                   submitted_submission_id
+            FROM exam_attempt_drafts
+            WHERE paper_id = ? AND student_id = ? AND attempt_no = ?
+        """, (paper_id, student_id, attempt_no))
+        row = cursor.fetchone()
+        if row:
+            if row[4] is not None:
+                conn.rollback()
+                raise PermissionError(
+                    "This exam attempt was already submitted.")
+            draft = {
+                "id": row[0], "paper_id": paper_id, "student_id": student_id,
+                "attempt_no": row[1], "started_at": row[2],
+                "deadline": row[3], "submitted_submission_id": row[4],
+                "duration_minutes": int(paper[8] or 180),
+            }
+        else:
+            duration = int(paper[8] or 180)
+            now = _utc_now()
+            deadline = now + timedelta(minutes=duration)
+            cursor.execute("""
+                INSERT INTO exam_attempt_drafts
+                    (paper_id, student_id, attempt_no, started_at, deadline)
+                VALUES (?, ?, ?, ?, ?)
+            """, (paper_id, student_id, attempt_no,
+                  _utc_str(now), _utc_str(deadline)))
+            draft = {
+                "id": cursor.lastrowid, "paper_id": paper_id,
+                "student_id": student_id, "attempt_no": attempt_no,
+                "started_at": _utc_str(now), "deadline": _utc_str(deadline),
+                "submitted_submission_id": None,
+                "duration_minutes": duration,
+            }
+            cursor.execute("""
+                UPDATE exam_attempt_drafts SET updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (draft["id"],))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return draft
+
+
+def get_exam_draft(student_id: int, paper_id: int, attempt_no: int):
+    """Draft + autosaved answers for one attempt (student-scoped)."""
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        row = cursor.execute("""
+            SELECT id, started_at, deadline, submitted_submission_id
+            FROM exam_attempt_drafts
+            WHERE paper_id = ? AND student_id = ? AND attempt_no = ?
+        """, (paper_id, student_id, attempt_no)).fetchone()
+        if not row:
+            return None
+        answers = {}
+        for qid, text, marked in cursor.execute("""
+            SELECT question_id, answer_text, marked_for_review
+            FROM exam_draft_answers WHERE draft_id = ?
+        """, (row[0],)).fetchall():
+            answers[qid] = {"answer": text, "marked": bool(marked)}
+        return {
+            "id": row[0], "started_at": row[1], "deadline": row[2],
+            "submitted_submission_id": row[3], "answers": answers,
+        }
+    finally:
+        conn.close()
+
+
+def save_exam_draft_answers(student_id: int, paper_id: int, attempt_no: int,
+                            answers: dict):
+    """Autosave answers for an active draft. answers maps question_id to
+    either an answer string or {"answer": str, "marked": bool}."""
+    if not isinstance(answers, dict):
+        raise ValueError("Answers must be an object.")
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        row = cursor.execute("""
+            SELECT id, deadline, submitted_submission_id
+            FROM exam_attempt_drafts
+            WHERE paper_id = ? AND student_id = ? AND attempt_no = ?
+        """, (paper_id, student_id, attempt_no)).fetchone()
+        if not row:
+            conn.rollback()
+            raise PermissionError("No active exam session for this attempt.")
+        draft_id, deadline_raw, submitted = row
+        if submitted is not None:
+            conn.rollback()
+            raise PermissionError("This exam attempt was already submitted.")
+        deadline = _parse_utc(deadline_raw)
+        if deadline and _utc_now() > deadline + timedelta(
+                seconds=_EXAM_DEADLINE_GRACE_SECONDS):
+            conn.rollback()
+            raise PermissionError("The exam time has expired.")
+        valid_qids = {r[0] for r in cursor.execute(
+            "SELECT id FROM exam_questions WHERE paper_id = ?",
+            (paper_id,)).fetchall()}
+        saved = 0
+        now_str = _utc_str(_utc_now())
+        for key, value in answers.items():
+            try:
+                qid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if qid not in valid_qids:
+                continue
+            if isinstance(value, dict):
+                text = str(value.get("answer") or "")
+                marked = 1 if value.get("marked") else 0
+            else:
+                text = str(value or "")
+                marked = None
+            text = text.strip()[:_EXAM_ANSWER_MAX_CHARS]
+            if marked is None:
+                cursor.execute("""
+                    INSERT INTO exam_draft_answers
+                        (draft_id, question_id, answer_text, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(draft_id, question_id) DO UPDATE SET
+                        answer_text = excluded.answer_text,
+                        updated_at = excluded.updated_at
+                """, (draft_id, qid, text, now_str))
+            else:
+                cursor.execute("""
+                    INSERT INTO exam_draft_answers
+                        (draft_id, question_id, answer_text,
+                         marked_for_review, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(draft_id, question_id) DO UPDATE SET
+                        answer_text = excluded.answer_text,
+                        marked_for_review = excluded.marked_for_review,
+                        updated_at = excluded.updated_at
+                """, (draft_id, qid, text, marked, now_str))
+            saved += 1
+        cursor.execute("""
+            UPDATE exam_attempt_drafts SET updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (draft_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return {"saved": saved, "server_time": now_str}
+
+
+def submit_exam_attempt(student_id: int, paper_id: int, answers: dict):
+    """Submit a student's Final Exam answers once per attempt.
+
+    answers: {question_id: answer_text} — missing questions are stored as
+    unanswered (early submission is allowed). If a timed draft exists for
+    the attempt, the server-side deadline is enforced. Returns submission id.
+    """
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        paper = _exam_for_student_submission(cursor, paper_id, student_id)
+        eligibility = _exam_eligibility_for_submission(
+            cursor, student_id, paper[1])
+        if not eligibility.get("eligible"):
+            conn.rollback()
+            raise PermissionError(
+                "You must complete the course requirements before sitting "
+                "the Final Exam."
+            )
+        attempt_no, retake_auth_id = _exam_next_attempt(
+            cursor, student_id, paper_id)
+        # Server-side deadline: a timed draft whose deadline plus grace has
+        # passed cannot be submitted late.
+        draft_row = cursor.execute("""
+            SELECT id, deadline, submitted_submission_id
+            FROM exam_attempt_drafts
+            WHERE paper_id = ? AND student_id = ? AND attempt_no = ?
+        """, (paper_id, student_id, attempt_no)).fetchone()
+        if draft_row and draft_row[2] is None:
+            deadline = _parse_utc(draft_row[1])
+            if deadline and _utc_now() > deadline + timedelta(
+                    seconds=_EXAM_DEADLINE_GRACE_SECONDS):
+                # Grace fully expired. Autosaved answers are frozen at this
+                # point (save_exam_draft_answers rejects post-grace writes),
+                # so submit exactly what was saved. This guarantees the
+                # attempt reaches a reviewable terminal state instead of
+                # remaining an unsubmitted draft forever, and preserves the
+                # student's latest valid work. Caller-supplied answers are
+                # ignored here so post-expiry typing can never leak in.
+                frozen = {}
+                for _qid, _text in cursor.execute("""
+                    SELECT question_id, answer_text
+                    FROM exam_draft_answers WHERE draft_id = ?
+                """, (draft_row[0],)).fetchall():
+                    frozen[_qid] = _text
+                answers = frozen
+
+        questions = _exam_questions_for_eval(cursor, paper_id)
+        if not questions:
+            conn.rollback()
+            raise ValueError("This Final Exam has no questions.")
+        valid_qids = {q["id"] for q in questions}
+        if not isinstance(answers, dict):
+            conn.rollback()
+            raise ValueError("Answers must be provided for the exam.")
+        given_qids = {
+            int(k) for k in answers if str(k).lstrip("-").isdigit()}
+        unknown = given_qids - valid_qids
+        if unknown:
+            conn.rollback()
+            raise ValueError("Answers contain unknown questions.")
+        clean_answers = {}
+        for qid in valid_qids:
+            clean_answers[qid] = str(
+                answers.get(qid, answers.get(str(qid), "")) or "").strip()
+
+        cursor.execute("""
+            INSERT INTO exam_submissions
+                (paper_id, student_id, attempt_no)
+            VALUES (?, ?, ?)
+        """, (paper_id, student_id, attempt_no))
+        submission_id = cursor.lastrowid
+        if draft_row:
+            cursor.execute("""
+                UPDATE exam_attempt_drafts
+                SET submitted_submission_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND submitted_submission_id IS NULL
+            """, (submission_id, draft_row[0]))
+        if retake_auth_id is not None:
+            cursor.execute("""
+                UPDATE exam_retake_authorizations
+                SET consumed_submission_id = ?
+                WHERE id = ?
+            """, (submission_id, retake_auth_id))
+        # Link any pre-submit session signals to this attempt.
+        cursor.execute("""
+            UPDATE exam_proctoring_events
+            SET submission_id = ?
+            WHERE student_id = ? AND paper_id = ?
+              AND submission_id IS NULL
+        """, (submission_id, student_id, paper_id))
+        for q in questions:
+            cursor.execute("""
+                INSERT INTO exam_submission_answers
+                    (submission_id, question_id, student_answer)
+                VALUES (?, ?, ?)
+            """, (submission_id, q["id"], clean_answers[q["id"]]))
+
+        cursor.execute("""
+            SELECT p.teacher_id, s.name, c.title
+            FROM exam_papers p
+            JOIN students s ON s.id = ?
+            JOIN courses c ON c.id = p.course_id
+            WHERE p.id = ?
+        """, (student_id, paper_id))
+        info = cursor.fetchone()
+        if info and info[0]:
+            _insert_teacher_notification(
+                cursor, info[0], "exam_submitted",
+                f"Final Exam submission: {info[2]}",
+                f"{info[1]} submitted the Final Exam for \"{info[2]}\".")
+        _insert_admin_notification(
+            cursor, "exam_submitted",
+            f"Final Exam submitted: {info[2] if info else paper[2]}",
+            f"{info[1] if info else 'A student'} submitted a Final Exam "
+            f"attempt.",
+            actor_type="student",
+            actor_name=info[1] if info else "",
+            related_student_id=student_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    _evaluate_exam_submission(submission_id)
+    return submission_id
+
+
+def _evaluate_exam_submission(submission_id: int):
+    """Attach deterministic/AI suggested marks to a locked submission."""
+    from utils import exam_eval
+
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT paper_id, status FROM exam_submissions WHERE id = ?
+        """, (submission_id,))
+        sub = cursor.fetchone()
+        if not sub or sub[1] == "approved":
+            return
+        questions = _exam_questions_rows(cursor, sub[0])
+        cursor.execute("""
+            SELECT question_id, student_answer
+            FROM exam_submission_answers WHERE submission_id = ?
+        """, (submission_id,))
+        answers = {r[0]: r[1] for r in cursor.fetchall()}
+        evaluation = exam_eval.evaluate_exam_attempt(questions, answers)
+
+        for qid, result in evaluation["results"].items():
+            cursor.execute("""
+                UPDATE exam_submission_answers
+                SET ai_suggested_marks = ?, eval_status = ?,
+                    eval_confidence = ?, eval_detail = ?
+                WHERE submission_id = ? AND question_id = ?
+            """, (
+                result.get("suggested_marks"), result.get("status"),
+                result.get("confidence"), result.get("detail"),
+                submission_id, qid))
+        cursor.execute("""
+            UPDATE exam_submissions
+            SET status = 'evaluated', evaluated_at = CURRENT_TIMESTAMP,
+                eval_model = ?, eval_error = ?
+            WHERE id = ? AND status != 'approved'
+        """, (evaluation.get("eval_model"), evaluation.get("eval_error"),
+              submission_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_student_exam_submission(student_id: int, paper_id: int):
+    """Student-visible Final Exam result.
+
+    Questions must already be fetched via get_published_exam_for_student.
+    Marks/feedback are returned only after teacher approval.
+    """
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, attempt_no, status, total_awarded, total_max,
+                   percentage, result, feedback, submitted_at, evaluated_at,
+                   approved_at
+            FROM exam_submissions
+            WHERE paper_id = ? AND student_id = ?
+            ORDER BY attempt_no DESC, id DESC LIMIT 1
+        """, (paper_id, student_id))
+        sub = cursor.fetchone()
+        if not sub:
+            return None
+        approved = sub[2] == "approved"
+        answers = {}
+        cursor.execute("""
+            SELECT a.question_id, a.student_answer, a.awarded_marks,
+                   a.teacher_note, a.eval_detail, q.prompt, q.qtype, q.marks,
+                   q.options_json
+            FROM exam_submission_answers a
+            JOIN exam_questions q ON q.id = a.question_id
+            WHERE a.submission_id = ?
+            ORDER BY q.position, q.id
+        """, (sub[0],))
+        for r in cursor.fetchall():
+            answers[r[0]] = {
+                "question_id": r[0],
+                "student_answer": r[1],
+                "awarded_marks": r[2] if approved else None,
+                "teacher_note": r[3] if approved else None,
+                "eval_detail": r[4] if approved else None,
+                "prompt": r[5], "qtype": r[6], "marks": r[7],
+                "options": json.loads(r[8]) if r[8] else None,
+            }
+        return {
+            "id": sub[0], "attempt_no": sub[1], "status": sub[2],
+            "total_awarded": sub[3] if approved else None,
+            "total_max": sub[4] if approved else None,
+            "percentage": sub[5] if approved else None,
+            "result": sub[6] if approved else None,
+            "feedback": sub[7] if approved else None,
+            "submitted_at": sub[8], "evaluated_at": sub[9],
+            "approved_at": sub[10],
+            "answers": answers,
+        }
+    finally:
+        conn.close()
+
+
+def get_teacher_exam_submissions(teacher_id: int):
+    """Final Exam submissions for papers the teacher may manage."""
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT es.id, es.paper_id, es.student_id, s.name, s.avatar,
+                   es.attempt_no, es.status, es.total_awarded, es.total_max,
+                   es.percentage, es.result, es.submitted_at, es.evaluated_at,
+                   es.approved_at, p.title, p.course_id, c.title
+            FROM exam_submissions es
+            JOIN exam_papers p ON p.id = es.paper_id
+            JOIN courses c ON c.id = p.course_id
+            JOIN students s ON s.id = es.student_id
+            ORDER BY es.id DESC
+        """)
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    out = []
+    for r in rows:
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            _assert_exam_teacher(cursor, teacher_id, r[1])
+        except PermissionError:
+            continue
+        finally:
+            conn.close()
+        out.append({
+            "submission_id": r[0], "paper_id": r[1], "student_id": r[2],
+            "student_name": r[3], "student_avatar": r[4],
+            "attempt_no": r[5],
+            "status": r[6], "total_awarded": r[7], "total_max": r[8],
+            "percentage": r[9], "result": r[10],
+            "submitted_at": r[11], "evaluated_at": r[12], "approved_at": r[13],
+            "paper_title": r[14], "course_id": r[15], "course_title": r[16],
+        })
+    return out
+
+
+def get_exam_submission_detail(submission_id: int, teacher_id: int):
+    """Teacher-only Final Exam review detail, including answer keys and AI
+    suggestions."""
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN")
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT es.id, es.paper_id, es.student_id, s.name,
+                   es.attempt_no, es.status, es.total_awarded, es.total_max,
+                   es.percentage, es.result, es.feedback, es.eval_model,
+                   es.eval_error, es.submitted_at, es.evaluated_at,
+                   es.approved_at
+            FROM exam_submissions es
+            JOIN students s ON s.id = es.student_id
+            WHERE es.id = ?
+        """, (submission_id,))
+        sub = cursor.fetchone()
+        if not sub:
+            raise PermissionError("The exam submission does not exist.")
+        paper_row = _assert_exam_teacher(cursor, teacher_id, sub[1])
+        questions = _exam_questions_rows(cursor, sub[1])
+        cursor.execute("""
+            SELECT question_id, student_answer, awarded_marks, teacher_note,
+                   ai_suggested_marks, eval_status, eval_confidence, eval_detail
+            FROM exam_submission_answers WHERE submission_id = ?
+        """, (submission_id,))
+        answer_map = {r[0]: r[1:] for r in cursor.fetchall()}
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    items = []
+    for q in questions:
+        ans = answer_map.get(q["id"], ("", None, None, None, None, None, None, None))
+        items.append({
+            **q,
+            "student_answer": ans[0],
+            "awarded_marks": ans[1],
+            "teacher_note": ans[2],
+            "ai_suggested_marks": ans[3],
+            "eval_status": ans[4],
+            "eval_confidence": ans[5],
+            "eval_detail": ans[6],
+        })
+    return {
+        "submission_id": sub[0], "paper_id": sub[1], "student_id": sub[2],
+        "student_name": sub[3], "attempt_no": sub[4], "status": sub[5],
+        "total_awarded": sub[6], "total_max": sub[7], "percentage": sub[8],
+        "result": sub[9], "feedback": sub[10], "eval_model": sub[11],
+        "eval_error": sub[12], "submitted_at": sub[13], "evaluated_at": sub[14],
+        "approved_at": sub[15], "course_id": paper_row[0],
+        "course_type": paper_row[1], "program_code": paper_row[2],
+        "questions": items,
+    }
+
+
+def approve_exam_submission(
+    submission_id: int,
+    teacher_id: int,
+    marks_map: dict,
+    feedback: str = "",
+    notes_map: dict | None = None,
+    override_reason: str = "",
+    final_result: str | None = None,
+):
+    """Approve a teacher-reviewed Final Exam result (atomic).
+
+    Teacher may correct/override marks; overrides are recorded with a reason.
+    Teacher makes final PASS/FAIL decision (default follows 40/70 rule).
+    Certificate is NOT auto-issued; separate teacher certificate approval required.
+    """
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT es.id, es.paper_id, es.status, es.student_id
+            FROM exam_submissions es WHERE es.id = ?
+        """, (submission_id,))
+        sub = cursor.fetchone()
+        if not sub:
+            raise PermissionError("The exam submission does not exist.")
+        if sub[2] == "approved":
+            raise PermissionError("This Final Exam result is already approved.")
+        paper_row = _assert_exam_teacher(cursor, teacher_id, sub[1])
+        student_id = sub[3]
+        course_id = paper_row[0]
+
+        questions = _exam_questions_rows(cursor, sub[1])
+        qmarks = {q["id"]: q["marks"] for q in questions}
+        if not isinstance(marks_map, dict) or set(
+                int(k) for k in marks_map if str(k).lstrip("-").isdigit()
+        ) != set(qmarks):
+            raise ValueError("Marks must be provided for every exam question.")
+        awarded = {}
+        for qid, marks in marks_map.items():
+            qid_int = int(qid)
+            if qid_int not in qmarks:
+                raise ValueError("Marks contain an unknown question.")
+            if not isinstance(marks, (int, float)) or isinstance(marks, bool):
+                raise ValueError("Marks must be numbers.")
+            if marks < 0 or marks > qmarks[qid_int]:
+                raise ValueError(
+                    f"Marks for a question must be between 0 and {qmarks[qid_int]}."
+                )
+            awarded[qid_int] = float(marks)
+
+        cursor.execute("""
+            SELECT question_id, ai_suggested_marks
+            FROM exam_submission_answers WHERE submission_id = ?
+        """, (submission_id,))
+        suggested_map = {int(r[0]): r[1] for r in cursor.fetchall()}
+        override_reason = str(override_reason or "").strip()
+        overridden_qids = []
+        for qid, mark in awarded.items():
+            suggested = suggested_map.get(qid)
+            if suggested is not None and abs(float(mark) - float(suggested)) > 0.001:
+                overridden_qids.append(qid)
+        if overridden_qids and not override_reason:
+            override_reason = "Teacher adjusted AI-suggested marks after review."
+
+        total_max = float(sum(qmarks.values()) or EXAM_TOTAL_MARKS)
+        total_awarded = round(sum(awarded.values()), 2)
+        percentage = round((total_awarded / total_max) * 100, 2) if total_max else 0.0
+        computed_result = "PASS" if total_awarded >= EXAM_PASS_MARKS else "FAIL"
+        normalized_final = str(final_result or "").strip().upper()
+        if normalized_final and normalized_final not in ("PASS", "FAIL"):
+            raise ValueError("Final result must be PASS or FAIL.")
+        if normalized_final == "PASS" and total_awarded < EXAM_PASS_MARKS:
+            raise ValueError("PASS requires at least 40/70 marks.")
+        if normalized_final == "FAIL" and total_awarded >= EXAM_PASS_MARKS and not override_reason:
+            raise ValueError("Provide a reason when overriding a passing score to FAIL.")
+        result = normalized_final or computed_result
+
+        notes = notes_map or {}
+        for qid, marks in awarded.items():
+            note = str(notes.get(str(qid), notes.get(qid, "")) or "").strip()
+            if qid in overridden_qids and override_reason and "override reason:" not in note.lower():
+                note = (note + (" " if note else "") + f"[Override reason: {override_reason}]").strip()
+            cursor.execute("""
+                UPDATE exam_submission_answers
+                SET awarded_marks = ?, teacher_note = ?
+                WHERE submission_id = ? AND question_id = ?
+            """, (marks, note or None, submission_id, qid))
+
+        fb_parts = []
+        fb = (feedback or "").strip()
+        if fb:
+            fb_parts.append(fb)
+        if override_reason:
+            fb_parts.append(f"Override reason: {override_reason}")
+        if result != computed_result:
+            fb_parts.append(f"Final decision override: {result} (marks-based recommendation: {computed_result})")
+        feedback_to_store = "\n".join(fb_parts).strip() or None
+
+        cursor.execute("""
+            UPDATE exam_submissions
+            SET status = 'approved', total_awarded = ?, total_max = ?,
+                percentage = ?, result = ?, feedback = ?,
+                approved_at = CURRENT_TIMESTAMP, approved_by = ?
+            WHERE id = ?
+        """, (total_awarded, total_max, percentage, result,
+              feedback_to_store, teacher_id, submission_id))
+
+        cursor.execute("""
+            SELECT p.title, c.title, s.name
+            FROM exam_papers p
+            JOIN courses c ON c.id = p.course_id
+            JOIN students s ON s.id = ?
+            WHERE p.id = ?
+        """, (student_id, sub[1]))
+        info = cursor.fetchone()
+        paper_title = info[0] if info else "Final Exam"
+        course_title = info[1] if info else ""
+        student_name = info[2] if info else ""
+        cursor.execute("SELECT name FROM teachers WHERE id = ?", (teacher_id,))
+        teacher_row = cursor.fetchone()
+        teacher_name = teacher_row[0] if teacher_row else ""
+        student_message = (
+            f"Your Final Exam for {course_title} was approved: "
+            f"{total_awarded}/{total_max} marks ({percentage}%). Result: {result}."
+            + (f" Feedback: {fb[:300]}" if fb else "")
+            + (" Certificate is eligible and pending separate teacher certificate approval." if result == "PASS" else ""))
+        _insert_notification(
+            cursor, student_id, "exam_result_approved",
+            f"Final Exam result: {result}", student_message)
+        if result == "PASS":
+            _insert_notification(
+                cursor, student_id, "certificate_eligible",
+                "Certificate eligible (approval pending)",
+                f"You passed {course_title} ({total_awarded}/{total_max}, {percentage}%). Your certificate requires separate teacher certificate approval before it can be issued/downloaded.")
+            _fanout_parent_notifications(
+                cursor, student_id, "certificate_eligible",
+                "Certificate eligible (approval pending)",
+                f"{student_name} passed {course_title} ({total_awarded}/{total_max}, {percentage}%). Certificate is eligible and pending teacher approval.")
+        _fanout_parent_notifications(
+            cursor, student_id, "exam_result_approved",
+            f"{student_name}'s Final Exam result: {result}",
+            student_message)
+        _insert_admin_notification(
+            cursor, "exam_result_approved",
+            f"Final Exam approved: {paper_title}",
+            f"{student_name}'s Final Exam result was approved: "
+            f"{total_awarded}/{total_max} marks ({result}).",
+            actor_type="teacher", actor_name=teacher_name,
+            related_student_id=student_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    try:
+        from utils.notification_dispatch import notify_parents_post_commit
+        notify_parents_post_commit(
+            student_id, "exam_result_approved",
+            f"Final Exam result: {result}", student_message)
+    except Exception:
+        pass
+    # No auto-certificate issuance. Separate teacher certificate approval is required.
+
+
+def authorize_exam_retake(submission_id: int, teacher_id: int):
+    """Authorize one retake of an approved Final Exam submission.
+
+    Only the teacher who may manage the paper's course can authorize, the
+    referenced submission must be teacher-approved, and at most one active
+    (unconsumed) authorization may exist per student+paper. Returns the
+    authorization id. Previous submissions are never modified.
+    """
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT es.id, es.paper_id, es.student_id, es.status,
+                   es.attempt_no
+            FROM exam_submissions es WHERE es.id = ?
+        """, (submission_id,))
+        sub = cursor.fetchone()
+        if not sub:
+            raise PermissionError("The exam submission does not exist.")
+        if sub[3] != "approved":
+            raise ValueError(
+                "A retake can only be authorized after the result is "
+                "teacher-approved.")
+        paper_row = _assert_exam_teacher(cursor, teacher_id, sub[1])
+        cursor.execute("""
+            SELECT id FROM exam_retake_authorizations
+            WHERE paper_id = ? AND student_id = ?
+              AND consumed_submission_id IS NULL
+        """, (sub[1], sub[2]))
+        if cursor.fetchone():
+            raise PermissionError(
+                "A retake is already authorized for this student.")
+        cursor.execute("""
+            INSERT INTO exam_retake_authorizations
+                (paper_id, student_id, submission_id, authorized_by)
+            VALUES (?, ?, ?, ?)
+        """, (sub[1], sub[2], submission_id, teacher_id))
+        auth_id = cursor.lastrowid
+        cursor.execute("""
+            SELECT s.name, c.title FROM students s, courses c
+            WHERE s.id = ? AND c.id = ?
+        """, (sub[2], paper_row[0]))
+        student_name, course_title = cursor.fetchone()
+        cursor.execute("SELECT name FROM teachers WHERE id = ?", (teacher_id,))
+        teacher_name = cursor.fetchone()[0]
+        _insert_notification(
+            cursor, sub[2], "exam_retake_authorized",
+            "Final Exam retake authorized",
+            f"Your teacher authorized a retake of the Final Exam for "
+            f"{course_title} (attempt {int(sub[4]) + 1}). "
+            f"Your previous result is preserved.")
+        _insert_admin_notification(
+            cursor, "exam_retake_authorized",
+            "Final Exam retake authorized",
+            f"{teacher_name} authorized a Final Exam retake for "
+            f"{student_name}.",
+            actor_type="teacher", actor_name=teacher_name,
+            related_student_id=sub[2])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return auth_id
+
+
+def get_student_final_exam_overview(student_id: int) -> list[dict]:
+    """Summarize course-specific Final Exam status for a student dashboard."""
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.id, c.title, c.icon
+            FROM courses c
+            JOIN enrollments e ON e.course_id = c.id
+            WHERE e.student_id = ? AND c.is_active = 1
+              AND c.publication_status = 'published'
+            ORDER BY c.title COLLATE NOCASE
+        """, (student_id,))
+        courses = cursor.fetchall()
+        overview = []
+        for course_id, course_title, icon in courses:
+            eligibility = exam_course_eligible(student_id, course_id)
+            cursor.execute("""
+                SELECT id, status, total_marks, duration_minutes
+                FROM exam_papers
+                WHERE course_id = ? AND status = 'published'
+                ORDER BY id DESC LIMIT 1
+            """, (course_id,))
+            paper_row = cursor.fetchone()
+            submission = None
+            paper = None
+            if paper_row:
+                paper = {
+                    "id": paper_row[0], "status": paper_row[1],
+                    "total_marks": paper_row[2],
+                    "duration_minutes": paper_row[3],
+                }
+                cursor.execute("""
+                    SELECT id, attempt_no, status, total_awarded,
+                           total_max, percentage, result, approved_at
+                    FROM exam_submissions
+                    WHERE paper_id = ? AND student_id = ?
+                    ORDER BY attempt_no DESC, id DESC LIMIT 1
+                """, (paper_row[0], student_id))
+                row = cursor.fetchone()
+                if row:
+                    submission = {
+                        "id": row[0], "attempt_no": row[1], "status": row[2],
+                        "total_awarded": row[3], "total_max": row[4],
+                        "percentage": row[5], "result": row[6],
+                        "approved_at": row[7],
+                    }
+            overview.append({
+                "course_id": course_id,
+                "course_title": course_title,
+                "icon": icon,
+                "eligible": bool(eligibility.get("eligible")),
+                "eligibility_reason": eligibility.get("reason"),
+                "paper": paper,
+                "submission": submission,
+            })
+        return overview
+    finally:
+        conn.close()
+
+
+def get_admin_final_exam_overview(admin_session: dict) -> dict:
+    """Admin-only course/paper/submission/monitoring overview."""
+    _require_admin_session(admin_session)
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT p.id, p.course_id, c.title, p.title, p.status,
+                   p.total_marks, p.duration_minutes, p.generated_by,
+                   p.created_at, p.updated_at
+            FROM exam_papers p
+            JOIN courses c ON c.id = p.course_id
+            ORDER BY p.id DESC
+        """)
+        papers = [{
+            "id": row[0], "course_id": row[1], "course_title": row[2],
+            "title": row[3], "status": row[4], "total_marks": row[5],
+            "duration_minutes": row[6], "generated_by": row[7],
+            "created_at": row[8], "updated_at": row[9],
+        } for row in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT es.id, es.paper_id, es.student_id, s.name,
+                   es.attempt_no, es.status, es.total_awarded,
+                   es.total_max, es.percentage, es.result,
+                   es.submitted_at, es.approved_at
+            FROM exam_submissions es
+            JOIN students s ON s.id = es.student_id
+            ORDER BY es.id DESC
+        """)
+        submissions = [{
+            "id": row[0], "paper_id": row[1], "student_id": row[2],
+            "student_name": row[3], "attempt_no": row[4], "status": row[5],
+            "total_awarded": row[6], "total_max": row[7],
+            "percentage": row[8], "result": row[9],
+            "submitted_at": row[10], "approved_at": row[11],
+        } for row in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT event_type, COUNT(*) FROM exam_proctoring_events
+            GROUP BY event_type ORDER BY event_type
+        """)
+        proctor_counts = {
+            row[0]: row[1] for row in cursor.fetchall()
+        }
+        return {
+            "papers": papers,
+            "submissions": submissions,
+            "proctoring_counts": proctor_counts,
+        }
+    finally:
+        conn.close()
+
+
+def get_exam_retake_authorization(student_id: int, paper_id: int):
+    """The student's active (unconsumed) retake authorization, if any."""
+    create_tables()
+    conn = get_connection()
+    try:
+        row = conn.execute("""
+            SELECT id, submission_id, authorized_by, authorized_at
+            FROM exam_retake_authorizations
+            WHERE paper_id = ? AND student_id = ?
+              AND consumed_submission_id IS NULL
+            ORDER BY id DESC LIMIT 1
+        """, (paper_id, student_id)).fetchone()
+        if not row:
+            return None
+        return {"id": row[0], "submission_id": row[1],
+                "authorized_by": row[2], "authorized_at": row[3]}
+    finally:
+        conn.close()
+
+
+def get_exam_submission_attempts(student_id: int, paper_id: int):
+    """All of a student's attempts for a paper, newest first (student-safe:
+    marks only after approval, same rule as get_student_exam_submission)."""
+    create_tables()
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT id, attempt_no, status, total_awarded, total_max,
+                   percentage, result, submitted_at, approved_at
+            FROM exam_submissions
+            WHERE paper_id = ? AND student_id = ?
+            ORDER BY attempt_no DESC, id DESC
+        """, (paper_id, student_id)).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        approved = r[2] == "approved"
+        out.append({
+            "id": r[0], "attempt_no": r[1], "status": r[2],
+            "total_awarded": r[3] if approved else None,
+            "total_max": r[4] if approved else None,
+            "percentage": r[5] if approved else None,
+            "result": r[6] if approved else None,
+            "submitted_at": r[7], "approved_at": r[8],
+        })
+    return out
+
+
+_PROCTORING_EVENT_TYPES = {
+    "session_start", "media_granted", "media_denied", "media_error",
+    "tab_hidden", "tab_visible", "window_blur", "window_focus",
+    "page_exit", "heartbeat", "network_offline", "network_online",
+}
+_PROCTORING_MAX_EVENTS = 500
+_PROCTORING_DETAIL_MAX = 300
+
+
+def record_exam_proctoring_events(student_id: int, paper_id: int, events: list):
+    """Store browser-reported exam session signals for teacher review.
+
+    Events are informational evidence only — they never auto-penalize. Unknown
+    event types and oversized batches are dropped, not raised.
+
+    The student must be enrolled in the paper's course, the paper must be
+    published on an active published course, and the student must satisfy the
+    same server-side exam eligibility used for submission — otherwise a
+    PermissionError is raised so signals can never be forged for another
+    student or an exam the student cannot sit.
+    """
+    if not isinstance(events, list) or not events:
+        return 0
+    create_tables()
+    conn = get_connection()
+    inserted = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT p.course_id FROM exam_papers p
+            JOIN courses c ON c.id = p.course_id
+            WHERE p.id = ? AND p.status = 'published'
+              AND c.is_active = 1 AND c.publication_status = 'published'
+        """, (paper_id,))
+        paper = cursor.fetchone()
+        if not paper:
+            conn.rollback()
+            raise PermissionError("This Final Exam is not available.")
+        course_id = paper[0]
+        cursor.execute("""
+            SELECT 1 FROM enrollments
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id))
+        if not cursor.fetchone():
+            conn.rollback()
+            raise PermissionError(
+                "Only an enrolled student can record exam session signals.")
+        eligibility = _exam_eligibility_for_submission(
+            cursor, student_id, course_id)
+        if not eligibility.get("eligible"):
+            conn.rollback()
+            raise PermissionError(
+                "Exam session signals require Final Exam eligibility.")
+        rows = []
+        for event in events[:_PROCTORING_MAX_EVENTS]:
+            if not isinstance(event, dict):
+                continue
+            event_type = str(event.get("type", "")).strip()
+            if event_type not in _PROCTORING_EVENT_TYPES:
+                continue
+            detail = str(event.get("detail", ""))[:_PROCTORING_DETAIL_MAX]
+            ts = str(event.get("ts", ""))[:40]
+            # submission_id stays NULL until submit_exam_attempt links the
+            # signals recorded during this attempt to the new submission.
+            rows.append((student_id, paper_id, None, event_type,
+                         f"{ts} {detail}".strip()[:_PROCTORING_DETAIL_MAX]))
+        if rows:
+            cursor.executemany("""
+                INSERT INTO exam_proctoring_events
+                    (student_id, paper_id, submission_id, event_type, detail)
+                VALUES (?, ?, ?, ?, ?)
+            """, rows)
+            inserted = len(rows)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return inserted
+
+
+def get_exam_proctoring_events(student_id: int, paper_id: int, teacher_id: int):
+    """Teacher-only view of a student's exam session signals for a paper."""
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN")
+        cursor = conn.cursor()
+        _assert_exam_teacher(cursor, teacher_id, paper_id)
+        rows = cursor.execute("""
+            SELECT event_type, detail, created_at, submission_id
+            FROM exam_proctoring_events
+            WHERE student_id = ? AND paper_id = ?
+            ORDER BY id
+        """, (student_id, paper_id)).fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return [{"event_type": r[0], "detail": r[1], "created_at": r[2],
+             "submission_id": r[3]}
+            for r in rows]
+
+
+def get_exam_proctoring_summary(student_id: int, paper_id: int):
+    """Student-facing summary of their own recorded session signals."""
+    create_tables()
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT event_type, COUNT(*) FROM exam_proctoring_events
+            WHERE student_id = ? AND paper_id = ?
+            GROUP BY event_type
+        """, (student_id, paper_id)).fetchall()
+    finally:
+        conn.close()
+    return {r[0]: r[1] for r in rows}
+
+
+# Phase 3 proctoring thresholds (approved spec): suspicious signals are
+# tab_hidden, window_blur and page_exit only — media_*/heartbeat/network_*
+# events are informational and never counted. 2-4 suspicious events propose
+# a 10-minute pause review; 5+ propose a retake review. Proposals are
+# teacher-facing recommendations only — nothing is applied automatically.
+_SUSPICIOUS_PROCTORING_TYPES = {"tab_hidden", "window_blur", "page_exit"}
+_PROCTORING_PAUSE_MIN = 2
+_PROCTORING_RETAKE_MIN = 5
+
+
+def count_suspicious_proctoring_events(student_id: int, paper_id: int) -> int:
+    """Count suspicious session signals for a student+paper (any caller —
+    used by both the student warning path and the teacher review)."""
+    create_tables()
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT event_type FROM exam_proctoring_events
+            WHERE student_id = ? AND paper_id = ?
+        """, (student_id, paper_id)).fetchall()
+    finally:
+        conn.close()
+    return sum(1 for (t,) in rows if t in _SUSPICIOUS_PROCTORING_TYPES)
+
+
+def get_exam_proctoring_recommendation(student_id: int, paper_id: int,
+                                       teacher_id: int):
+    """Teacher-only proctoring review recommendation for a submission's
+    session signals. Returns a dict; never mutates state and never applies
+    any pause/retake automatically — the teacher decides."""
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN")
+        cursor = conn.cursor()
+        _assert_exam_teacher(cursor, teacher_id, paper_id)
+        suspicious = count_suspicious_proctoring_events(
+            student_id, paper_id)
+        if suspicious >= _PROCTORING_RETAKE_MIN:
+            level = "retake"
+            message = (
+                f"⚠️ {suspicious} suspicious session signals recorded "
+                "(tab switches, focus loss or exits). Proctoring review "
+                "recommended — consider whether a retake should be "
+                "required. This is a recommendation only; no action has "
+                "been taken automatically.")
+        elif suspicious >= _PROCTORING_PAUSE_MIN:
+            level = "pause"
+            message = (
+                f"⚠️ {suspicious} suspicious session signals recorded "
+                "(tab switches, focus loss or exits). Proctoring review "
+                "recommended — consider a 10-minute pause before further "
+                "review. This is a recommendation only; no action has "
+                "been taken automatically.")
+        else:
+            level = "none"
+            message = ""
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return {
+        "level": level,
+        "suspicious_events": suspicious,
+        "message": message,
+    }
 
 
 # Generation cooldown helpers (F1: exam paper generation retries)
@@ -11001,6 +14479,45 @@ def _insert_notification(
     ))
 
 
+def record_email_delivery(
+    recipient: str,
+    subject: str,
+    email_kind: str,
+    status: str,
+    attempts: int = 1,
+    detail: str = "",
+) -> None:
+    """Persist one email delivery outcome for observability.
+
+    status is one of: provider_accepted, failed, suppressed, not_configured.
+    created_at records when the final outcome was persisted. Provider
+    acceptance does not confirm delivery to the recipient's inbox.
+    Never raises — logging must not break the caller's flow.
+    """
+    try:
+        create_tables()
+        conn = get_connection()
+        try:
+            conn.execute("""
+                INSERT INTO email_delivery_log
+                    (recipient, subject, email_kind, status, attempts, detail)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                (recipient or "")[:200], (subject or "")[:200],
+                (email_kind or "")[:60], (status or "")[:20],
+                int(attempts or 1), (detail or "")[:500],
+            ))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.exception(
+            "Could not persist email delivery outcome (kind=%s, status=%s)",
+            email_kind,
+            status,
+        )
+
+
 def _grading_notification_exists(
     cursor, student_id: int, submission_id: int | None
 ) -> bool:
@@ -11533,11 +15050,12 @@ def dispatch_student_learning_event(
     actor_type: str = "system",
     actor_name: str = "",
     send_email: bool = True,
+    event_key: str | None = None,
 ) -> None:
     """Fan out one learning event to student + linked parents + admin feed.
 
     Notification rows commit in a single transaction; guardian emails are
-    sent only afterwards and never affect the committed rows.
+    queued only afterwards and never affect the committed rows.
     """
     create_tables()
     conn = get_connection()
@@ -11566,11 +15084,14 @@ def dispatch_student_learning_event(
         conn.close()
     if send_email:
         try:
-            from utils.notification_dispatch import notify_parents_post_commit
-            notify_parents_post_commit(
-                student_id, notification_type, title, message)
+            from utils.notification_dispatch import queue_parent_event_emails
+            queue_parent_event_emails(
+                student_id, notification_type, title, message, event_key)
         except Exception:
-            pass
+            logging.getLogger(__name__).exception(
+                "Could not queue post-commit parent email (type=%s)",
+                notification_type,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -11632,6 +15153,7 @@ def _teacher_link_counts(cursor, teacher_id: int) -> dict:
     courses_owned = count("courses")
     assignments_owned = count("assignments")
     papers_owned = count("question_papers")
+    exam_papers_owned = count("exam_papers")
     return {
         "Assigned courses": courses_owned,
         "Course permissions": cursor.execute(
@@ -11644,9 +15166,10 @@ def _teacher_link_counts(cursor, teacher_id: int) -> dict:
         ).fetchone()[0],
         "Assignments created": assignments_owned,
         "Question papers created": papers_owned,
+        "Final Exam papers created": exam_papers_owned,
         "Auto-evaluation records": count("auto_evaluations"),
         "Teacher notifications": count("teacher_notifications"),
-        "_blocking": courses_owned + assignments_owned + papers_owned,
+        "_blocking": courses_owned + assignments_owned + papers_owned + exam_papers_owned,
     }
 
 
@@ -11723,12 +15246,18 @@ def delete_admin_student(admin_session: dict, student_id: int) -> None:
             "(SELECT id FROM paper_submissions WHERE student_id = ?)",
             (student_id,),
         )
+        cursor.execute(
+            "DELETE FROM exam_submission_answers WHERE submission_id IN "
+            "(SELECT id FROM exam_submissions WHERE student_id = ?)",
+            (student_id,),
+        )
         for table in (
-            "paper_submissions", "notifications", "parent_notes",
-            "chat_history", "recommendations", "assessments", "quiz_progress",
-            "topic_quiz_attempts", "topic_progress", "student_badges",
-            "certificates", "submissions", "assignment_targets", "enrollments",
-            "student_academic_profiles", "parents",
+            "exam_submissions", "paper_submissions", "notifications",
+            "parent_notes", "chat_history", "recommendations", "assessments",
+            "quiz_progress", "topic_quiz_attempts", "topic_progress",
+            "student_badges", "certificates", "submissions",
+            "assignment_targets", "enrollments", "student_academic_profiles",
+            "parents",
         ):
             cursor.execute(
                 f"DELETE FROM {table} WHERE student_id = ?", (student_id,)
@@ -11753,6 +15282,11 @@ def delete_admin_parent(admin_session: dict, parent_id: int) -> None:
             "SELECT 1 FROM parents WHERE id = ?", (parent_id,)
         ).fetchone():
             raise LookupError("Parent account not found.")
+        # Guardian notifications belong to the account being deleted;
+        # removing them first keeps the parents FK satisfied.
+        cursor.execute(
+            "DELETE FROM parent_notifications WHERE parent_id = ?",
+            (parent_id,))
         cursor.execute("DELETE FROM parents WHERE id = ?", (parent_id,))
         conn.commit()
     except Exception:
@@ -11815,6 +15349,12 @@ def delete_admin_teacher(
                 "UPDATE auto_evaluations SET teacher_id = ? WHERE teacher_id = ?",
                 (reassign_to_teacher_id, teacher_id),
             )
+            # Final Exam papers follow the same ownership-transfer rule as
+            # question papers so teacher deletion never violates the FK.
+            cursor.execute(
+                "UPDATE exam_papers SET teacher_id = ? WHERE teacher_id = ?",
+                (reassign_to_teacher_id, teacher_id),
+            )
 
         cursor.execute(
             "DELETE FROM teacher_notifications WHERE teacher_id = ?", (teacher_id,)
@@ -11834,3 +15374,299 @@ def delete_admin_teacher(
         raise
     finally:
         conn.close()
+
+
+# -------------------------------------------------------------
+# EMAIL QUEUE (idempotent background delivery)
+#
+# The queue table is intentionally NOT created by create_tables(). It is an
+# explicit, additive migration so application startup never changes the live
+# database until the operator approves and runs create_email_queue_schema().
+# -------------------------------------------------------------
+
+def email_queue_available() -> bool:
+    """Return True only when the approved email_queue migration exists."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_queue'"
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def create_email_queue_schema() -> None:
+    """Explicit additive migration for the background email queue.
+
+    Call only on a disposable database or after the live-database approval
+    gate. This is deliberately separate from create_tables().
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS email_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                recipient TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                email_kind TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued','sending','sent','failed','suppressed','not_configured')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                next_attempt_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                sent_at TIMESTAMP
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_email_queue_due "
+            "ON email_queue(status, next_attempt_at, id)"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _require_email_queue() -> None:
+    if not email_queue_available():
+        raise RuntimeError(
+            "Email queue migration has not been applied. "
+            "Run create_email_queue_schema() only after approval."
+        )
+
+
+def enqueue_email_message(
+    event_id: str,
+    recipient: str,
+    subject: str,
+    body_text: str,
+    email_kind: str = "learning_event",
+    max_attempts: int = 3,
+) -> dict:
+    """Queue one rendered email. ``event_id`` makes retries idempotent."""
+    create_tables()
+    _require_email_queue()
+    event_id = str(event_id or "").strip()
+    recipient = str(recipient or "").strip().lower()
+    if not event_id or not recipient:
+        raise ValueError("An email event id and recipient are required.")
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT OR IGNORE INTO email_queue
+                (event_id, recipient, subject, body_text, email_kind, max_attempts)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (event_id, recipient, str(subject or ""), str(body_text or ""),
+              str(email_kind or "learning_event"), int(max_attempts)))
+        inserted = cursor.rowcount > 0
+        row = cursor.execute(
+            "SELECT id, status FROM email_queue WHERE event_id = ?",
+            (event_id,)).fetchone()
+        conn.commit()
+        return {"queued": inserted, "id": row[0] if row else None,
+                "status": row[1] if row else None}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def claim_due_email_messages(limit: int = 10, now: float | None = None) -> list[dict]:
+    """Claim queued messages whose retry time has arrived."""
+    create_tables()
+    if not email_queue_available():
+        return []
+    now = time.time() if now is None else float(now)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        rows = cursor.execute("""
+            SELECT id, event_id, recipient, subject, body_text, email_kind, attempts, max_attempts
+            FROM email_queue
+            WHERE status = 'queued' AND next_attempt_at <= ?
+            ORDER BY id
+            LIMIT ?
+        """, (now, int(limit))).fetchall()
+        claimed = []
+        for row in rows:
+            cursor.execute("""
+                UPDATE email_queue
+                SET status = 'sending', attempts = attempts + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'queued'
+            """, (row[0],))
+            if cursor.rowcount:
+                claimed.append({
+                    "id": row[0], "event_id": row[1], "recipient": row[2],
+                    "subject": row[3], "body_text": row[4], "email_kind": row[5],
+                    "attempts": row[6] + 1, "max_attempts": row[7],
+                })
+        conn.commit()
+        return claimed
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def complete_email_message(queue_id: int, status: str, detail: str = "") -> None:
+    """Mark a claimed message sent/failed/suppressed/not_configured."""
+    create_tables()
+    _require_email_queue()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            UPDATE email_queue
+            SET status = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP,
+                sent_at = CASE WHEN ? = 'sent' THEN CURRENT_TIMESTAMP ELSE sent_at END
+            WHERE id = ?
+        """, (status, str(detail or "")[:1000], status, int(queue_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def retry_email_message(queue_id: int, error: str, max_attempts: int) -> None:
+    """Return a failed claim to queued with exponential backoff, or fail it."""
+    create_tables()
+    _require_email_queue()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        row = cursor.execute(
+            "SELECT attempts, max_attempts FROM email_queue WHERE id = ?",
+            (int(queue_id),)).fetchone()
+        if not row:
+            conn.rollback()
+            return
+        attempts, cap = int(row[0]), int(row[1] or max_attempts or 3)
+        delay = min(300, 2 ** max(0, attempts - 1))
+        if attempts >= cap:
+            cursor.execute("""
+                UPDATE email_queue
+                SET status = 'failed', last_error = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (str(error or "")[:1000], int(queue_id)))
+        else:
+            cursor.execute("""
+                UPDATE email_queue
+                SET status = 'queued', next_attempt_at = ?, last_error = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (time.time() + delay, str(error or "")[:1000], int(queue_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_email_queue_stats() -> dict:
+    """Queue monitoring snapshot for admin/tests."""
+    create_tables()
+    if not email_queue_available():
+        return {"queued": 0, "sending": 0, "sent": 0, "failed": 0,
+                "suppressed": 0, "not_configured": 0, "total": 0,
+                "oldest_queued_at": None, "available": False}
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT status, COUNT(*), MIN(created_at), MAX(updated_at)
+            FROM email_queue GROUP BY status
+        """).fetchall()
+        stats = {"queued": 0, "sending": 0, "sent": 0, "failed": 0,
+                 "suppressed": 0, "not_configured": 0, "total": 0,
+                 "oldest_queued_at": None, "available": True}
+        for status, count, oldest, newest in rows:
+            stats[status] = int(count)
+            stats["total"] += int(count)
+            if status == "queued" and (stats["oldest_queued_at"] is None or (oldest or "") < stats["oldest_queued_at"]):
+                stats["oldest_queued_at"] = oldest
+        return stats
+    finally:
+        conn.close()
+
+
+def get_teacher_certificate_queue(teacher_id: int) -> list[dict]:
+    """Approved PASS exam results that still need separate certificate approval."""
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT s.id, s.name, c.id, c.title, es.id, es.total_awarded,
+                   es.total_max, es.percentage, es.approved_at
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            JOIN courses c ON c.id = ep.course_id
+            JOIN students s ON s.id = es.student_id
+            WHERE es.status = 'approved' AND es.result = 'PASS'
+              AND (c.teacher_id = ? OR c.program_code IN (
+                  SELECT program_code FROM teacher_program_permissions
+                  WHERE teacher_id = ? AND program_code IS NOT NULL AND program_code != ''
+              ))
+              AND NOT EXISTS (
+                  SELECT 1 FROM certificate_approvals ca
+                  WHERE ca.student_id = s.id AND ca.course_id = c.id
+                    AND ca.exam_submission_id = es.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM certificates cert
+                  WHERE cert.student_id = s.id AND cert.course_id = c.id
+              )
+            ORDER BY es.approved_at DESC, s.name
+        """, (teacher_id, teacher_id))
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    return [{
+        "student_id": r[0], "student_name": r[1], "course_id": r[2],
+        "course_title": r[3], "exam_submission_id": r[4],
+        "total_awarded": r[5], "total_max": r[6], "percentage": r[7],
+        "approved_at": r[8],
+    } for r in rows]
+
+
+def get_parent_final_exam_results(student_id: int) -> list[dict]:
+    """Parent-safe view: only teacher-approved Final Exam results."""
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.title, ep.title, es.attempt_no, es.total_awarded,
+                   es.total_max, es.percentage, es.result, es.approved_at
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            JOIN courses c ON c.id = ep.course_id
+            WHERE es.student_id = ? AND es.status = 'approved'
+            ORDER BY es.approved_at DESC, es.id DESC
+        """, (student_id,))
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+    return [{
+        "course_title": r[0], "paper_title": r[1], "attempt_no": r[2],
+        "total_awarded": r[3], "total_max": r[4], "percentage": r[5],
+        "result": r[6], "approved_at": r[7],
+    } for r in rows]

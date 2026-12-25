@@ -5,6 +5,7 @@ from html import escape as _html_escape
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
 from utils.config import get_config_value
 import database.data as db
+from utils.session_roles import clear_other_role_sessions
 
 # Dynamic reload fallback to ensure all functions are in memory
 if not hasattr(db, "authenticate_parent"):
@@ -33,7 +34,7 @@ render_sidebar_header()
 st.markdown("""
 <div class="hero-container" style="padding: 24px;">
     <div style="display: flex; align-items: center; gap: 14px;">
-        <span style="font-size: 38px;">ðŸ‘¨â€ðŸ‘©â€ðŸ‘§</span>
+        <span style="font-size: 38px;">👨‍👩‍👧</span>
         <div>
             <h2 style="margin: 0; color: #0f172a; font-weight: 800;">Parents & Guardians Portal</h2>
             <p style="color: #475569; font-size: 0.95rem; margin: 4px 0 0 0;">
@@ -56,7 +57,7 @@ if not st.session_state.get("parent_logged_in"):
         st.markdown("""
         <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px; box-shadow: 0 4px 14px rgba(0,0,0,0.04); margin: 20px 0;">
             <div style="text-align: center; margin-bottom: 20px;">
-                <span style="font-size: 36px;">ðŸ”’</span>
+                <span style="font-size: 36px;">🔒</span>
                 <h3 style="margin: 8px 0 4px 0; color: #0f172a; font-weight: 800;">Guardian Verification</h3>
                 <p style="color: #64748b; font-size: 0.9rem; margin: 0;">
                     Please sign in to access your child's verified academic records.
@@ -65,7 +66,7 @@ if not st.session_state.get("parent_logged_in"):
         </div>
         """, unsafe_allow_html=True)
 
-        tab_signin, tab_reg = st.tabs(["ðŸ” Guardian Sign In", "ðŸ“ Register New Guardian"])
+        tab_signin, tab_reg = st.tabs(["🔐 Guardian Sign In", "📝 Register New Guardian"])
 
         # -----------------------------
         # TAB 1: PARENT SIGN IN
@@ -86,9 +87,14 @@ if not st.session_state.get("parent_logged_in"):
                     else:
                         parent_data, student_data = authenticate_parent(login_id, parent_pw)
                         if parent_data and student_data:
+                            clear_other_role_sessions(st.session_state, "parent")
                             st.session_state["parent_logged_in"] = True
                             st.session_state["parent_user"] = parent_data
                             st.session_state["parent_student"] = student_data
+                            from utils.session_token import issue_portal_token
+                            st.session_state["auth_token"] = issue_portal_token(
+                                "parent", pid=parent_data["id"],
+                                sid=student_data["id"])
                             st.success(f"Welcome, {parent_data['parent_name']}! Loading {student_data['name']}'s records...")
                             st.rerun()
                         else:
@@ -96,13 +102,18 @@ if not st.session_state.get("parent_logged_in"):
 
             # Fast 1-Click Demo Parent Account Login
             st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-            if st.button("âš¡ Fast Sign In as Demo Parent Account", use_container_width=True, type="secondary"):
+            if st.button("⚡ Fast Sign In as Demo Parent Account", use_container_width=True, type="secondary"):
                 if DEMO_PARENT_EMAIL and DEMO_PARENT_PASSWORD:
                     parent_data, student_data = authenticate_parent(DEMO_PARENT_EMAIL, DEMO_PARENT_PASSWORD)
                     if parent_data and student_data:
+                        clear_other_role_sessions(st.session_state, "parent")
                         st.session_state["parent_logged_in"] = True
                         st.session_state["parent_user"] = parent_data
                         st.session_state["parent_student"] = student_data
+                        from utils.session_token import issue_portal_token
+                        st.session_state["auth_token"] = issue_portal_token(
+                            "parent", pid=parent_data["id"],
+                            sid=student_data["id"])
                         st.success("Signed in as the demo guardian!")
                         st.rerun()
                 else:
@@ -139,9 +150,14 @@ if not st.session_state.get("parent_logged_in"):
                             )
                             if success and data:
                                 parent_data, student_data = data
+                                clear_other_role_sessions(st.session_state, "parent")
                                 st.session_state["parent_logged_in"] = True
                                 st.session_state["parent_user"] = parent_data
                                 st.session_state["parent_student"] = student_data
+                                from utils.session_token import issue_portal_token
+                                st.session_state["auth_token"] = issue_portal_token(
+                                    "parent", pid=parent_data["id"],
+                                    sid=student_data["id"])
                                 st.success(msg)
                                 st.rerun()
                             else:
@@ -163,9 +179,11 @@ if (
     or parent_user.get("student_id") != student_id
     or not db.is_parent_authorized_for_student(parent_id, student_id)
 ):
+    st.session_state["_auth_bridge_clear"] = True
     st.session_state["parent_logged_in"] = False
     st.session_state.pop("parent_user", None)
     st.session_state.pop("parent_student", None)
+    st.session_state.pop("auth_token", None)
     st.error("Your guardian session is invalid or no longer linked. Please sign in again.")
     st.stop()
 
@@ -179,30 +197,32 @@ with col_top1:
     st.markdown(f"""
     <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 16px; margin: 10px 0 16px 0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
         <div style="display: flex; align-items: center; gap: 10px;">
-            <span style="font-size: 20px;">ðŸ›¡ï¸</span>
+            <span style="font-size: 20px;">🛡️</span>
             <div>
                 <span style="font-weight: 700; color: #0f172a; font-size: 0.92rem;">Guardian: {parent_user.get('parent_name', 'Guardian')}</span>
-                <span style="color: #64748b; font-size: 0.82rem; margin-left: 8px;">(Linked Child: <b style="color: #4f46e5;">{student_name}</b> â€¢ {student_email})</span>
+                <span style="color: #64748b; font-size: 0.82rem; margin-left: 8px;">(Linked Child: <b style="color: #4f46e5;">{student_name}</b> • {student_email})</span>
             </div>
         </div>
         <span style="background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; padding: 2px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: 700;">
-            â— VERIFIED PARENT SESSION
+            ● VERIFIED PARENT SESSION
         </span>
     </div>
     """, unsafe_allow_html=True)
 with col_top2:
     unread_pn = get_unread_parent_notification_count(parent_id)
-    bell_label = f"ðŸ”” {unread_pn}" if unread_pn else "ðŸ””"
+    bell_label = f"🔔 {unread_pn}" if unread_pn else "🔔"
     if st.button(bell_label, key="pn_bell", use_container_width=True,
                  help="Notifications"):
         st.session_state["pn_panel_open"] = not st.session_state.get(
             "pn_panel_open", False)
         st.rerun()
 with col_top3:
-    if st.button("ðŸšª Guardian Sign Out", use_container_width=True, type="secondary"):
+    if st.button("🚪 Guardian Sign Out", use_container_width=True, type="secondary"):
+        st.session_state["_auth_bridge_clear"] = True
         st.session_state["parent_logged_in"] = False
         st.session_state["parent_user"] = None
         st.session_state["parent_student"] = None
+        st.session_state.pop("auth_token", None)
         st.rerun()
 
 # -------------------------------------------------------------
@@ -213,7 +233,7 @@ if st.session_state.get("pn_panel_open"):
     pn_left, pn_right = st.columns([5, 1])
     with pn_left:
         pn_badge = f" ` {unread_pn} new`" if unread_pn else ""
-        st.markdown(f"ðŸ”” **Notifications for {student_name}**{pn_badge}")
+        st.markdown(f"🔔 **Notifications for {student_name}**{pn_badge}")
     with pn_right:
         if pn_items and unread_pn:
             if st.button("Mark all read", key="pn_mark_all",
@@ -222,7 +242,7 @@ if st.session_state.get("pn_panel_open"):
                 st.rerun()
     if not pn_items:
         st.markdown(
-            "ðŸ”• No notifications yet. Updates about your child's learning "
+            "🔕 No notifications yet. Updates about your child's learning "
             "will appear here.")
     else:
         for n in pn_items:
@@ -245,7 +265,7 @@ if st.session_state.get("pn_panel_open"):
                             mark_parent_notification_read(n["id"], parent_id)
                             st.rerun()
                     with p2:
-                        if st.button("âœ“", key=f"pn_check_{n['id']}",
+                        if st.button("✓", key=f"pn_check_{n['id']}",
                                      help="Mark as read",
                                      use_container_width=True):
                             mark_parent_notification_read(n["id"], parent_id)
@@ -284,13 +304,13 @@ st.markdown(f"""
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
         <div style="display: flex; align-items: center; gap: 14px;">
             <div style="font-size: 40px; background: #eef2ff; border-radius: 50%; width: 64px; height: 64px; display: flex; align-items: center; justify-content: center;">
-                {selected_student.get('avatar', 'ðŸŽ“')}
+                {selected_student.get('avatar', '🎓')}
             </div>
             <div>
                 <h3 style="margin: 0; color: #0f172a; font-weight: 800;">{student_name}</h3>
                 <div style="color: #64748b; font-size: 0.88rem; margin-top: 2px;">
                     Enrolled Goal: <b style="color: #4f46e5;">{selected_student.get('goal', 'Artificial Intelligence')}</b>
-                    â€¢ Skill Tier: <b style="color: #059669;">{selected_student.get('skill_level', 'Intermediate')}</b>
+                    • Skill Tier: <b style="color: #059669;">{selected_student.get('skill_level', 'Intermediate')}</b>
                 </div>
             </div>
         </div>
@@ -309,7 +329,7 @@ kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 with kpi1:
     st.markdown(f"""
     <div class="metric-box">
-        <div class="metric-num" style="color: #d97706;">ðŸ”¥ {streak} Days</div>
+        <div class="metric-num" style="color: #d97706;">🔥 {streak} Days</div>
         <div class="metric-label">Active Learning Streak</div>
     </div>
     """, unsafe_allow_html=True)
@@ -344,11 +364,11 @@ st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
 # 5 DETAILED TABS
 # -------------------------------------------------------------
 tab_progress, tab_quizzes, tab_tutor, tab_guidance, tab_notes = st.tabs([
-    "ðŸ“š Curriculum Improvement",
-    "ðŸ§  Assessment History",
-    "ðŸ¤– AI Tutor Doubts & Curiosity",
-    "ðŸ’¡ Parent Advisory & Tips",
-    "ðŸ’Œ Encouragement Notes"
+    "📚 Curriculum Improvement",
+    "🧠 Assessment History",
+    "🤖 AI Tutor Doubts & Curiosity",
+    "💡 Parent Advisory & Tips",
+    "💌 Encouragement Notes"
 ])
 
 # -------------------------------------------------------------
@@ -372,12 +392,12 @@ with tab_progress:
             <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-bottom: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.02);">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                     <div>
-                        <span style="font-size: 1.1rem; margin-right: 6px;">{course.get('icon', 'ðŸ“š')}</span>
+                        <span style="font-size: 1.1rem; margin-right: 6px;">{course.get('icon', '📚')}</span>
                         <b style="color: #0f172a; font-size: 1rem;">{course['title']}</b>
-                        <span style="color: #64748b; font-size: 0.85rem; margin-left: 8px;">({course.get('level', 'Intermediate')} â€¢ {course.get('duration', '4 weeks')})</span>
+                        <span style="color: #64748b; font-size: 0.85rem; margin-left: 8px;">({course.get('level', 'Intermediate')} • {course.get('duration', '4 weeks')})</span>
                     </div>
                     <span style="color: {status_color}; font-size: 0.85rem; font-weight: 700; background: #f8fafc; padding: 3px 10px; border-radius: 8px; border: 1px solid #e2e8f0;">
-                        {status_text} â€¢ {pct}%
+                        {status_text} • {pct}%
                     </span>
                 </div>
                 <div style="display: flex; justify-content: space-between; font-size: 0.82rem; color: #64748b; margin-bottom: 4px;">
@@ -400,12 +420,12 @@ with tab_quizzes:
     else:
         for idx, test in enumerate(assessments):
             score_color = "#059669" if test["percentage"] >= 80 else ("#d97706" if test["percentage"] >= 60 else "#dc2626")
-            level_label = f" Â· Level {test['level']}" if test.get("level") in (1, 2, 3, 4) else ""
+            level_label = f" · Level {test['level']}" if test.get("level") in (1, 2, 3, 4) else ""
             st.markdown(f"""
             <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; margin-bottom: 14px; box-shadow: 0 2px 6px rgba(0,0,0,0.02);">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
                     <div>
-                        <span style="font-weight: 800; font-size: 1.05rem; color: #0f172a;">ðŸ“ {test['topic']}{level_label}</span>
+                        <span style="font-weight: 800; font-size: 1.05rem; color: #0f172a;">📝 {test['topic']}{level_label}</span>
                         <span style="color: #64748b; font-size: 0.82rem; margin-left: 8px;">Completed on {test.get('taken_at', '')[:10]}</span>
                     </div>
                     <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 4px 12px; border-radius: 10px;">
@@ -440,7 +460,7 @@ with tab_tutor:
         for q in user_questions[-6:]:
             st.markdown(f"""
             <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; margin-bottom: 8px; display: flex; align-items: center; gap: 10px;">
-                <span style="font-size: 20px;">ðŸ’¡</span>
+                <span style="font-size: 20px;">💡</span>
                 <span style="color: #0f172a; font-weight: 600; font-size: 0.92rem;">"{q['content']}"</span>
             </div>
             """, unsafe_allow_html=True)
@@ -462,19 +482,19 @@ with tab_guidance:
         {
             "border": "#10b981",
             "title_color": "#065f46",
-            "title": "1. Celebrate Their Consistency ðŸ”¥",
+            "title": "1. Celebrate Their Consistency 🔥",
             "desc": f"{student_name} is currently on a <b>{streak}-day active learning streak</b>! Regular positive reinforcement for showing up every day builds strong discipline for technical careers."
         },
         {
             "border": "#4f46e5",
             "title_color": "#3730a3",
-            "title": "2. Encourage Hands-On Python Practice ðŸ’»",
+            "title": "2. Encourage Hands-On Python Practice 💻",
             "desc": f"The <b>Curriculum & Tracks</b> includes editable Python examples and study notes. Ask {student_name} to explain an example they have been reviewing."
         },
         {
             "border": "#f59e0b",
             "title_color": "#92400e",
-            "title": "3. Support Target Weak Areas ðŸŽ¯",
+            "title": "3. Support Target Weak Areas 🎯",
             "desc": f"Recent quiz diagnostics suggest reinforcing fundamentals in <i>{recent_weak}</i>. Encourage taking another short 3-question diagnostic quiz under <b>Diagnostic Quizzes</b>."
         }
     ]
@@ -495,7 +515,7 @@ with tab_notes:
     with st.form("parent_note_form", clear_on_submit=True):
         p_name = st.text_input("Your Name / Relationship", value=parent_user.get("parent_name", "Mom & Dad"))
         p_msg = st.text_area("Encouraging Message", placeholder="Write something inspiring (e.g. So proud of your 5-day streak! Keep up the great work on Python!)", height=90)
-        submitted = st.form_submit_button("ðŸ’Œ Post Encouragement Note", use_container_width=True, type="primary")
+        submitted = st.form_submit_button("💌 Post Encouragement Note", use_container_width=True, type="primary")
 
         if submitted:
             if p_name.strip() and p_msg.strip():
@@ -526,7 +546,7 @@ with tab_notes:
 # DOWNLOAD FORMAL REPORT CARD
 # -------------------------------------------------------------
 st.markdown("<hr style='margin: 28px 0; border: none; border-top: 1px solid #e2e8f0;'>", unsafe_allow_html=True)
-st.markdown("<h5 style='color: #0f172a; font-weight: 700;'>ðŸ“„ Download Official Progress Report</h5>", unsafe_allow_html=True)
+st.markdown("<h5 style='color: #0f172a; font-weight: 700;'>📄 Download Official Progress Report</h5>", unsafe_allow_html=True)
 
 from utils.progress_report_pdf import build_progress_report_pdf
 
@@ -545,7 +565,7 @@ report_pdf = build_progress_report_pdf(
 )
 
 st.download_button(
-    label=f"ðŸ“¥ Download {student_name}'s Progress Report (PDF)",
+    label=f"📥 Download {student_name}'s Progress Report (PDF)",
     data=report_pdf,
     file_name=f"LearnAI_Student_Progress_Report_{datetime.now().strftime('%Y%m%d')}.pdf",
     mime="application/pdf",

@@ -73,3 +73,99 @@ secrets*.json
 /assets/images/payal_home.png
 /assets/images/payal_home.png.jpeg
 /views/*.bak*
+
+# Generated LearnAI report documents and local report generators
+/LearnAI_18_Reports/Report_*.docx
+/LearnAI_18_Reports/Report_*.pdf
+/LearnAI_18_Reports/generate_reports.py
+/LearnAI_Project_Reports/LearnAI_14_Main_Reports.pdf
+/LearnAI_Project_Reports/README.txt
+/LearnAI_Project_Reports/generate_reports.py
+/LearnAI_Reports_Review/Report_*.docx
+/LearnAI_Reports_Review/Report_*.pdf
+/LearnAI_Reports_Review/generate_report06.py
+/LearnAI_Reports_Review/generate_reports_02_18.py
+/LearnAI_Reports_Review/invoice_reports.py
+
+# Local status and presentation artifacts
+/FINAL_STATUS.md
+/FINAL_SUMMARY.txt
+/STATUS_REPORT.md
+/PROJECT_PRESENTATION_DOCUMENT.md
+
+# Generated test, shell, and schema output files
+/final_suite.txt
+/full_suite*.txt
+/ps_output*.txt
+/suite_results.txt
+/suite_summary.txt
+/test_output.txt
+/two_test_output.txt
+/schema_report.txt
+
+# Generated schema documentation and duplicate ER diagram outputs
+/database_schema_docs.html
+/LearnAI_Complete_ER_Chen.dot
+/LearnAI_Complete_ER_Chen.png
+/LearnAI_Complete_ER_Chen.svg
+/LearnAI_ER_Final_Chen.dot
+/LearnAI_ER_Final_Chen.png
+/LearnAI_ER_Final_Chen.svg
+
+# One-off database and local utility scripts
+/check_db2.py
+/check_db3.py
+/check_path.py
+/check_test_db.py
+/copy_test_db.py
+/db_check.py
+/enhance_assignments.py
+/enhance_student_portal.py
+/gen_er.py
+/gen_er_final.py
+/gen_er_simple.py
+/generate_schema_docs.py
+/inspect_db.py
+/list_views.py
+/phase1_verify.py
+/phase2_teacher_assignment.py
+/run_suite_summary.py
+/verify_db.py
+/ocr.ps1
+/ocr_lines.ps1
+/test_impl.py
+
+# Auth session bridge signing secret (runtime-generated)
+session_secret.key
+
+# --- GitHub preparation: local-only artifacts -------------------------
+# IDE/tool worktrees and local caches
+.kilo/
+
+# Personal screenshots and audit/status reports (may contain student data)
+/screenshots/
+/profile_1c.json
+/report_1c.md
+/verify_*.md
+/MCA_*.md
+/complete_mca_project_final_signoff.md
+/LearnAI_Complete_Database_Schema.txt
+/er_diagram_mermaid.mmd
+
+# Generated report bundles (PDF/DOCX may contain student names)
+/LearnAI_18_Reports/
+/LearnAI_Project_Reports/
+/LearnAI_Reports_Review/
+
+# Stray test outputs and temp files not covered above
+/tmp_*.txt
+/%TEMP%*
+
+# Empty/one-off local files and maintenance scripts
+/database_state.py
+/migrate.py
+/test_db.py
+/test_gen_course.py
+/legacy_pages/
+/utils.py
+/database/final_exam_maintenance.py

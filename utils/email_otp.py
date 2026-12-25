@@ -1,9 +1,96 @@
+import os
 import secrets
 import smtplib
+import sys
+import logging
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from utils.config import get_config_value
+
+logger = logging.getLogger(__name__)
+_SMTP_TEST_SUPPRESSION_MSG = (
+    "Email delivery is disabled while automated tests are running."
+)
+
+
+def _smtp_suppressed_for_tests() -> bool:
+    """Block real SMTP sends while automated tests are running.
+
+    Returns True only when a test framework (unittest/pytest) is loaded in this
+    process AND the SMTP transport has not been explicitly mocked. Production
+    runs never have a test framework in ``sys.modules``. Set
+    ``LEARNAI_ALLOW_SMTP_IN_TESTS=1`` to override (e.g. deliberate live tests).
+    """
+    if os.environ.get("LEARNAI_ALLOW_SMTP_IN_TESTS"):
+        return False
+    if "unittest" not in sys.modules and "pytest" not in sys.modules:
+        return False
+    try:
+        import unittest.mock as _mock
+    except Exception:
+        return True
+    smtp_attr = getattr(smtplib, "SMTP", None)
+    return not isinstance(smtp_attr, _mock.NonCallableMock)
+
+
+def _log_delivery(recipient: str, subject: str, kind: str,
+                  status: str, attempts: int = 1, detail: str = "") -> None:
+    """Best-effort persistence of an email delivery outcome."""
+    try:
+        import database.data as db
+        db.record_email_delivery(recipient, subject, kind, status,
+                                 attempts=attempts, detail=detail)
+    except Exception as error:
+        logger.warning(
+            "Could not persist email status (kind=%s, status=%s, error_type=%s)",
+            kind,
+            status,
+            type(error).__name__,
+        )
+
+
+def _smtp_send(sender_email: str, app_password: str, receiver_email: str,
+               message, subject: str, kind: str):
+    """Send one email via Gmail SMTP with a single retry on transient
+    failures, persisting the outcome to email_delivery_log.
+
+    Returns (success: bool, error_message_or_None: str|None).
+    """
+    import time
+    last_error = ""
+    for attempt in (1, 2):
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=6) as server:
+                server.starttls()
+                server.login(sender_email, app_password)
+                refused = server.sendmail(
+                    sender_email, receiver_email, message.as_string())
+            if refused:
+                _log_delivery(receiver_email, subject, kind, "failed",
+                              attempt, "recipient refused by mail provider")
+                return False, ("Email delivery failed. The recipient was "
+                               "rejected by the mail provider.")
+            _log_delivery(
+                receiver_email,
+                subject,
+                kind,
+                "provider_accepted",
+                attempt,
+                "SMTP server accepted the message; inbox delivery is unconfirmed.",
+            )
+            return True, None
+        except smtplib.SMTPRecipientsRefused:
+            _log_delivery(receiver_email, subject, kind, "failed",
+                          attempt, "recipient refused by mail provider")
+            return False, ("Email delivery failed. The recipient was "
+                           "rejected by the mail provider.")
+        except (OSError, smtplib.SMTPException) as exc:
+            last_error = str(exc)
+            if attempt == 1:
+                time.sleep(1)
+    _log_delivery(receiver_email, subject, kind, "failed", 2, last_error)
+    return False, "Email delivery failed. Check the SMTP settings and try again."
 
 
 def generate_otp() -> str:
@@ -21,7 +108,13 @@ def send_otp_email(receiver_email: str, otp: str, purpose: str = "registration")
     app_password = app_password.replace(" ", "")
 
     if not sender_email or not app_password:
+        _log_delivery(receiver_email, "", "otp", "not_configured")
         return False, "Email delivery is not configured. Set SMTP_EMAIL and SMTP_APP_PASSWORD.", False
+
+    if _smtp_suppressed_for_tests():
+        _log_delivery(receiver_email, "", "otp", "suppressed",
+                      detail=_SMTP_TEST_SUPPRESSION_MSG)
+        return False, _SMTP_TEST_SUPPRESSION_MSG, False
 
     if purpose == "password_reset":
         subject = "LearnAI - Password Reset Code"
@@ -55,16 +148,13 @@ The LearnAI Team
     message["Subject"] = subject
     message.attach(MIMEText(body, "plain"))
 
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=6) as server:
-            server.starttls()
-            server.login(sender_email, app_password)
-            refused = server.sendmail(sender_email, receiver_email, message.as_string())
-            if refused:
-                return False, "Email delivery failed. The recipient was rejected by the mail provider.", False
-        return True, "Verification email sent successfully.", False
-    except (OSError, smtplib.SMTPException):
-        return False, "Email delivery failed. Check the SMTP settings and try again.", False
+    ok, err = _smtp_send(sender_email, app_password, receiver_email,
+                         message, subject, "otp")
+    if not ok:
+        return False, err, False
+    return True, (
+        "Verification email accepted by the provider; inbox delivery is not confirmed."
+    ), False
 
 
 def send_quiz_progress_email(
@@ -81,7 +171,13 @@ def send_quiz_progress_email(
     app_password = app_password.replace(" ", "")
 
     if not sender_email or not app_password:
+        _log_delivery(receiver_email, "", "quiz_progress", "not_configured")
         return False, "Email delivery is not configured. Set SMTP_EMAIL and SMTP_APP_PASSWORD."
+
+    if _smtp_suppressed_for_tests():
+        _log_delivery(receiver_email, "", "quiz_progress", "suppressed",
+                      detail=_SMTP_TEST_SUPPRESSION_MSG)
+        return False, _SMTP_TEST_SUPPRESSION_MSG
 
     message = MIMEMultipart()
     message["From"] = f"LearnAI Team <{sender_email}>"
@@ -100,16 +196,14 @@ Warm regards,
 The LearnAI Team
 """, "plain"))
 
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=6) as server:
-            server.starttls()
-            server.login(sender_email, app_password)
-            refused = server.sendmail(sender_email, receiver_email, message.as_string())
-            if refused:
-                return False, "Email delivery failed. The recipient was rejected by the mail provider."
-        return True, "Quiz progress email sent."
-    except (OSError, smtplib.SMTPException):
-        return False, "Email delivery failed. Check the SMTP settings and try again."
+    ok, err = _smtp_send(sender_email, app_password, receiver_email,
+                         message, f"LearnAI quiz update: {quiz_name}",
+                         "quiz_progress")
+    if not ok:
+        return False, err
+    return True, (
+        "Quiz email accepted by the email provider; inbox delivery is not confirmed."
+    )
 
 
 def send_parent_event_email(
@@ -124,7 +218,13 @@ def send_parent_event_email(
     app_password = app_password.replace(" ", "")
 
     if not sender_email or not app_password:
+        _log_delivery(receiver_email, "", "parent_event", "not_configured")
         return False, "Email delivery is not configured. Set SMTP_EMAIL and SMTP_APP_PASSWORD."
+
+    if _smtp_suppressed_for_tests():
+        _log_delivery(receiver_email, "", "parent_event", "suppressed",
+                      detail=_SMTP_TEST_SUPPRESSION_MSG)
+        return False, _SMTP_TEST_SUPPRESSION_MSG
 
     body_text = message or ""
     email_message = MIMEMultipart()
@@ -145,16 +245,14 @@ Warm regards,
 The LearnAI Team
 """, "plain", "utf-8"))
 
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=6) as server:
-            server.starttls()
-            server.login(sender_email, app_password)
-            refused = server.sendmail(sender_email, receiver_email, email_message.as_string())
-            if refused:
-                return False, "Email delivery failed. The recipient was rejected by the mail provider."
-        return True, "Notification email sent."
-    except (OSError, smtplib.SMTPException):
-        return False, "Email delivery failed. Check the SMTP settings and try again."
+    ok, err = _smtp_send(
+        sender_email, app_password, receiver_email, email_message,
+        f"LearnAI update for {student_name}: {title}", "parent_event")
+    if not ok:
+        return False, err
+    return True, (
+        "Notification accepted by the email provider; inbox delivery is not confirmed."
+    )
 
 
 def send_lesson_completion_email(
@@ -171,7 +269,13 @@ def send_lesson_completion_email(
     app_password = app_password.replace(" ", "")
 
     if not sender_email or not app_password:
+        _log_delivery(receiver_email, "", "lesson_completion", "not_configured")
         return False, "Email delivery is not configured. Set SMTP_EMAIL and SMTP_APP_PASSWORD."
+
+    if _smtp_suppressed_for_tests():
+        _log_delivery(receiver_email, "", "lesson_completion", "suppressed",
+                      detail=_SMTP_TEST_SUPPRESSION_MSG)
+        return False, _SMTP_TEST_SUPPRESSION_MSG
 
     message = MIMEMultipart()
     message["From"] = f"LearnAI Team <{sender_email}>"
@@ -190,13 +294,35 @@ Regards,
 LearnAI – AI Personalized Learning Platform
 """, "plain", "utf-8"))
 
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=6) as server:
-            server.starttls()
-            server.login(sender_email, app_password)
-            refused = server.sendmail(sender_email, receiver_email, message.as_string())
-            if refused:
-                return False, "Email delivery failed. The recipient was rejected by the mail provider."
-        return True, "Lesson completion email sent."
-    except (OSError, smtplib.SMTPException):
-        return False, "Email delivery failed. Check the SMTP settings and try again."
+    ok, err = _smtp_send(
+        sender_email, app_password, receiver_email, message,
+        "LearnAI Update – Your Child Completed a Lesson", "lesson_completion")
+    if not ok:
+        return False, err
+    return True, (
+        "Lesson update accepted by the email provider; inbox delivery is not confirmed."
+    )
+def send_queue_email(
+    receiver_email: str,
+    subject: str,
+    body_text: str,
+    email_kind: str = "learning_event",
+):
+    sender_email = get_config_value("SMTP_EMAIL") or get_config_value("LEARNAI_SENDER_EMAIL")
+    app_password = get_config_value("SMTP_APP_PASSWORD") or get_config_value("LEARNAI_APP_PASSWORD")
+    app_password = app_password.replace(" ", "")
+    if not sender_email or not app_password:
+        _log_delivery(receiver_email, "", email_kind or "learning_event", "not_configured")
+        return False, "Email delivery is not configured. Set SMTP_EMAIL and SMTP_APP_PASSWORD.", "not_configured"
+    if _smtp_suppressed_for_tests():
+        _log_delivery(receiver_email, "", email_kind or "learning_event", "suppressed", detail=_SMTP_TEST_SUPPRESSION_MSG)
+        return False, _SMTP_TEST_SUPPRESSION_MSG, "suppressed"
+    message = MIMEMultipart()
+    message["From"] = f"LearnAI Team <{sender_email}>"
+    message["To"] = receiver_email
+    message["Subject"] = subject
+    message.attach(MIMEText(body_text or "", "plain", "utf-8"))
+    ok, err = _smtp_send(sender_email, app_password, receiver_email, message, subject, email_kind or "learning_event")
+    if not ok:
+        return False, err, "retry"
+    return True, "accepted", "sent"

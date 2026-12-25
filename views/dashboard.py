@@ -1,6 +1,7 @@
 import streamlit as st
 import importlib
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
+from utils.formatting import fmt_marks
 import database.data as db
 
 if not hasattr(db, "get_latest_parent_note"):
@@ -16,6 +17,8 @@ get_student_notifications = getattr(db, "get_student_notifications", lambda sid,
 get_unread_notification_count = getattr(db, "get_unread_notification_count", lambda sid: 0)
 mark_notification_read = getattr(db, "mark_notification_read", lambda nid, sid: False)
 mark_all_notifications_read = getattr(db, "mark_all_notifications_read", lambda sid: 0)
+get_student_final_exam_overview = getattr(
+    db, "get_student_final_exam_overview", lambda sid: [])
 
 apply_custom_theme()
 render_sidebar_header()
@@ -186,6 +189,50 @@ if certs:
     </div>
     """, unsafe_allow_html=True)
 
+# Final Examination status
+st.markdown("<h3 style='color: #0f172a; font-weight: 800;'>📝 Final Examinations</h3>", unsafe_allow_html=True)
+try:
+    exam_overview = get_student_final_exam_overview(user_id)
+except Exception:
+    exam_overview = []
+
+if exam_overview:
+    for item in exam_overview:
+        paper = item["paper"]
+        submission = item["submission"]
+        if submission:
+            status = (
+                f"{submission['status'].replace('_', ' ').title()} "
+                f"(attempt {submission['attempt_no']})"
+            )
+            if submission["status"] == "approved":
+                status = (
+                    f"Approved — {submission['result']} "
+                    f"{fmt_marks(submission['total_awarded'] or 0)}/"
+                    f"{fmt_marks(submission['total_max'] or 70)} "
+                    f"({fmt_marks(submission['percentage'] or 0)}%)"
+                )
+        elif paper:
+            status = "Eligible" if item["eligible"] else "Locked"
+        else:
+            status = "Not published"
+        with st.container(border=True):
+            st.markdown(
+                f"**{item['icon']} {item['course_title']}**"
+            )
+            st.caption(status)
+            if paper and item["eligible"] and not submission:
+                if st.button(
+                    "Open Final Examination",
+                    key=f"dashboard_exam_{item['course_id']}",
+                    use_container_width=True,
+                ):
+                    st.session_state["selected_course_id"] = item["course_id"]
+                    st.session_state[f"open_final_exam_{item['course_id']}"] = True
+                    st.switch_page("views/courses.py")
+else:
+    st.caption("No published Final Examinations are currently available.")
+
 # 4 Stat Metric Cards
 m1, m2, m3, m4 = st.columns(4)
 
@@ -201,7 +248,7 @@ with m2:
     st.markdown(f"""
     <div class="metric-box">
         <div class="metric-num">{total_completed_mods}</div>
-        <div class="metric-label">Lessons Completed</div>
+        <div class="metric-label">Modules Completed</div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -231,6 +278,26 @@ with col_left:
 
     if enrollments:
         for course in enrollments:
+            ctype = course.get("course_type") or ""
+            topic_total = course.get("topic_total") or 0
+            module_total = course.get("module_total")
+            if module_total is None:
+                module_total = len(course.get("modules") or [])
+            if ctype in ("academic", "skill") and topic_total:
+                units_label = (
+                    f"{course.get('topic_completed') or 0} of {topic_total} topics"
+                )
+            elif module_total:
+                units_label = (
+                    f"{course.get('module_completed', len(course.get('completed_modules') or []))}"
+                    f" of {module_total} modules"
+                )
+            elif topic_total:
+                units_label = (
+                    f"{course.get('topic_completed') or 0} of {topic_total} topics"
+                )
+            else:
+                units_label = "self-paced"
             st.markdown(f"""
             <div class="learnai-card">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
@@ -240,7 +307,7 @@ with col_left:
                             <h4 style="color: #0f172a; margin: 0; font-weight: 700;">{course['title']}</h4>
                         </div>
                         <div style="color: #64748b; font-size: 0.85rem; margin-top: 4px;">
-                            {course['category']} • {course['level']} • {len(course['completed_modules'])} of {len(course['modules'])} modules
+                            {course['category']} • {course['level']} • {units_label}
                         </div>
                     </div>
                     <span class="badge badge-primary">{course['progress_pct']}% Done</span>

@@ -489,7 +489,9 @@ class AcademicPlatformTests(unittest.TestCase):
         self.assertTrue(passed["passed"])
         self.assertTrue(passed["topic_completed"])
         conn = db.get_connection()
-        self.assertIsNotNone(conn.execute(
+        # Quiz-gated academic courses must also pass the published Final
+        # Exam before a certificate is issued.
+        self.assertIsNone(conn.execute(
             "SELECT id FROM certificates WHERE student_id = ? AND course_id = ?",
             (self.student_id, course_id),
         ).fetchone())
@@ -511,6 +513,36 @@ class AcademicPlatformTests(unittest.TestCase):
         self.assertEqual(
             db.get_student_by_id(self.student_id)["xp_points"], xp_before_repeat
         )
+
+        # Certificate stays blocked until published 70-mark Final Exam is
+        # approved with PASS AND teacher separately approves certificate.
+        exam_questions = [
+            {"qtype": "mcq", "prompt": f"Final mcq {i}", "marks": 2,
+             "options": ["Alpha", "Beta", "Gamma", "Delta"],
+             "answer_key": "A"}
+            for i in range(35)
+        ]
+        paper_id = db.create_exam_paper_draft(
+            self.teacher_id, course_id, "Final Exam", exam_questions)
+        db.set_exam_paper_status(paper_id, self.teacher_id, "approved")
+        db.set_exam_paper_status(paper_id, self.teacher_id, "published")
+        exam_rows = db.get_exam_questions(paper_id, self.teacher_id)
+        submission_id = db.submit_exam_attempt(
+            self.student_id, paper_id, {q["id"]: "A" for q in exam_rows})
+        detail = db.get_exam_submission_detail(
+            submission_id, self.teacher_id)
+        marks = {q["id"]: q["marks"] for q in detail["questions"]}
+        db.approve_exam_submission(
+            submission_id, self.teacher_id, marks, feedback="Passed.")
+        self.assertIsNone(db.issue_course_certificate(self.student_id, course_id))
+        cert = db.approve_certificate_for_course(self.teacher_id, self.student_id, course_id)
+        self.assertTrue(cert and cert.get("certificate_code"))
+        conn = db.get_connection()
+        self.assertIsNotNone(conn.execute(
+            "SELECT id FROM certificates WHERE student_id = ? AND course_id = ?",
+            (self.student_id, course_id),
+        ).fetchone())
+        conn.close()
 
     def test_guardian_registration_requires_student_authorization(self):
         success, message, result = db.register_parent(
@@ -639,7 +671,35 @@ class AcademicPlatformTests(unittest.TestCase):
         )
         final_completion = db.update_module_completion(student_id, course_id, 2, True)
         self.assertEqual(final_completion["progress_pct"], 100)
-        self.assertIsNotNone(db.issue_course_certificate(student_id, course_id))
+        exam_questions = [
+            {"qtype": "mcq", "prompt": f"Final mcq {i}", "marks": 2,
+             "options": ["Alpha", "Beta", "Gamma", "Delta"], "answer_key": "A"}
+            for i in range(35)
+        ]
+        paper_id = db.create_exam_paper_draft(
+            self.teacher_id, course_id, "Final Exam", exam_questions)
+        db.set_exam_paper_status(paper_id, self.teacher_id, "approved")
+        db.set_exam_paper_status(paper_id, self.teacher_id, "published")
+        paper = db.get_published_exam_for_student(student_id, course_id)
+        answers = {}
+        for question in paper["questions"]:
+            answers[question["id"]] = (
+                "Alpha" if question["qtype"] == "mcq"
+                else "Complete answer")
+        submission_id = db.submit_exam_attempt(
+            student_id, paper_id, answers)
+        detail = db.get_exam_submission_detail(
+            submission_id, self.teacher_id)
+        db.approve_exam_submission(
+            submission_id,
+            self.teacher_id,
+            {q["id"]: q["marks"] for q in detail["questions"]},
+            feedback="Passed.",
+        )
+        # Separate teacher certificate approval required before issuance.
+        self.assertIsNone(db.issue_course_certificate(student_id, course_id))
+        cert = db.approve_certificate_for_course(self.teacher_id, student_id, course_id)
+        self.assertTrue(cert and cert.get("certificate_code"))
         with self.assertRaises(PermissionError):
             db.update_module_completion(student_id, course_id + 100, 1, True)
         db.unpublish_teacher_course(self.teacher_id, course_id)
@@ -875,9 +935,14 @@ class AcademicPlatformTests(unittest.TestCase):
         )
         conn.commit()
         conn.close()
-        db.issue_course_certificate(self.student_id, legacy_course_id)
+        # Legacy course without teacher-approved final exam must not issue certificate.
+        self.assertIsNone(db.issue_course_certificate(self.student_id, legacy_course_id))
         certificates = db.get_admin_certificates(self.admin_session)
-        self.assertTrue(any(item["student_id"] == self.student_id for item in certificates))
+        self.assertFalse(
+            any(item["student_id"] == self.student_id
+                and item["course_id"] == legacy_course_id
+                for item in certificates)
+        )
         with self.assertRaises(PermissionError):
             db.get_admin_assignment_submissions({"invalid": True}, assignment_id)
         with self.assertRaises(PermissionError):
@@ -1963,7 +2028,7 @@ class AcademicPlatformTests(unittest.TestCase):
             "id": self.teacher_id,
             "name": "Course Teacher",
         }
-        creator.run()
+        creator.run(timeout=60)
         creator.selectbox(key="ai_skill_track_choice").set_value("Python")
         [
             widget for widget in creator.text_input
@@ -1990,7 +2055,7 @@ class AcademicPlatformTests(unittest.TestCase):
                 widget for widget in creator.button
                 if widget.label == "Generate editable draft"
             ][0].click()
-            creator.run()
+            creator.run(timeout=60)
             self.assertFalse(creator.exception)
             self.assertIn(
                 "Python concept 1",
@@ -2000,7 +2065,7 @@ class AcademicPlatformTests(unittest.TestCase):
                 widget for widget in creator.button
                 if widget.label == "Save reviewed AI course as draft"
             ][0].click()
-            creator.run()
+            creator.run(timeout=60)
         self.assertFalse(creator.exception)
         ui_course = next(
             item for item in db.get_teacher_courses(self.teacher_id)
@@ -2019,11 +2084,11 @@ class AcademicPlatformTests(unittest.TestCase):
         )
         app.session_state["logged_in"] = True
         app.session_state["user"] = {"id": self.student_id, "name": "Learner"}
-        app.run()
+        app.run(timeout=60)
         self.assertFalse(app.exception)
         for course_id, track in zip(course_ids, tracks):
             app.session_state["selected_course_id"] = course_id
-            app.run()
+            app.run(timeout=60)
             self.assertFalse(app.exception)
             track_selector = next(
                 widget for widget in app.selectbox

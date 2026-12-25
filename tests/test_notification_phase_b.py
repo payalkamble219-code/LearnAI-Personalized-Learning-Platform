@@ -20,6 +20,7 @@ class PhaseBNotificationTests(unittest.TestCase):
         self._patcher.start()
         # Never attempt real SMTP during tests
         import utils.notification_dispatch as _nd
+        self._notification_dispatch = _nd
         self._mail_patcher = patch.object(
             _nd, "send_parent_event_emails",
             return_value={"linked": True, "sent": 0, "failed": 0})
@@ -66,6 +67,7 @@ class PhaseBNotificationTests(unittest.TestCase):
         conn.close()
 
     def tearDown(self):
+        self._notification_dispatch.wait_for_email_tasks()
         self._mail_patcher.stop()
         for n, v in self._demo.items():
             setattr(db, n, v)

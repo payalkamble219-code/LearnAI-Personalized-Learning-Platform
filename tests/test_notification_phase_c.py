@@ -30,6 +30,7 @@ class PhaseCNotificationTests(unittest.TestCase):
             setattr(db, n, "")
         db.create_tables()
         import utils.notification_dispatch as _nd
+        self._notification_dispatch = _nd
         self._mail_patcher = patch.object(
             _nd, "send_parent_event_emails",
             return_value={"linked": True, "sent": 0, "failed": 0})
@@ -64,6 +65,7 @@ class PhaseCNotificationTests(unittest.TestCase):
         db.enroll_student_in_course(self.student_id, self.course_id)
 
     def tearDown(self):
+        self._notification_dispatch.wait_for_email_tasks()
         self._mail_patcher.stop()
         for n, v in self._demo.items():
             setattr(db, n, v)
@@ -104,6 +106,38 @@ class PhaseCNotificationTests(unittest.TestCase):
         notifs = db.get_student_notifications(sid, limit=200)
         return [n for n in notifs if ntype is None or n["type"] == ntype]
 
+    def _publish_passing_exam(self):
+        questions = [
+            {"qtype": "mcq", "prompt": f"MCQ {i}", "marks": 2,
+             "options": ["A", "B", "C", "D"], "answer_key": "A"}
+            for i in range(35)
+        ]
+        paper_id = db.create_exam_paper_draft(
+            self.teacher_id,
+            self.course_id,
+            "Temporary Final Exam",
+            questions,
+        )
+        db.set_exam_paper_status(paper_id, self.teacher_id, "approved")
+        db.set_exam_paper_status(paper_id, self.teacher_id, "published")
+        paper = db.get_published_exam_for_student(
+            self.student_id, self.course_id)
+        answers = {
+            q["id"]: ("A" if q["qtype"] == "mcq" else "Complete answer")
+            for q in paper["questions"]
+        }
+        submission_id = db.submit_exam_attempt(
+            self.student_id, paper_id, answers)
+        detail = db.get_exam_submission_detail(
+            submission_id, self.teacher_id)
+        db.approve_exam_submission(
+            submission_id,
+            self.teacher_id,
+            {q["id"]: q["marks"] for q in detail["questions"]},
+            feedback="Temporary passing result.",
+        )
+        return paper_id
+
     # ---------- assessment_completed ----------
 
     def test_assessment_completed_fans_out(self):
@@ -139,14 +173,18 @@ class PhaseCNotificationTests(unittest.TestCase):
             "AND course_id=?", (self.student_id, self.course_id))
         conn.commit()
         conn.close()
-        code = db.issue_course_certificate(self.student_id, self.course_id)
+        self._publish_passing_exam()
+        # PASS alone does not issue certificate; teacher approval required.
+        self.assertIsNone(db.issue_course_certificate(self.student_id, self.course_id))
+        res = db.approve_certificate_for_course(self.teacher_id, self.student_id, self.course_id, "approved")
+        code = res["certificate_code"]
         self.assertTrue(code)
         cert_notifs = self._pn(self.p1, "certificate_issued")
         self.assertEqual(len(cert_notifs), 1)
         self.assertIn(code, cert_notifs[0]["message"])
         self.assertEqual(len(self._an("certificate_issued")), 1)
-        # second call returns existing code -> no duplicate
-        db.issue_course_certificate(self.student_id, self.course_id)
+        # second call returns existing code -> no duplicate notification
+        db.approve_certificate_for_course(self.teacher_id, self.student_id, self.course_id, "approved again")
         self.assertEqual(len(self._pn(self.p1, "certificate_issued")), 1)
 
     # ---------- course_completed ----------
@@ -161,12 +199,21 @@ class PhaseCNotificationTests(unittest.TestCase):
         for m in modules:
             db.update_module_completion(
                 self.student_id, self.course_id, m["id"], True)
+        conn = db.get_connection()
+        conn.execute(
+            "UPDATE enrollments SET progress_pct=100 WHERE student_id=? "
+            "AND course_id=?", (self.student_id, self.course_id))
+        conn.commit()
+        conn.close()
+        self._publish_passing_exam()
         completed = [n for n in self._pn(self.p1, "course_completed")]
         self.assertEqual(len(completed), 1)
         self.assertIn("100%", completed[0]["message"])
         self.assertEqual(len(self._an("course_completed")), 1)
         self.assertEqual(len(self._sn(self.student_id, "course_completed")), 1)
-        # certificate also issued at 100%
+        # certificate requires separate teacher approval (no auto-issue)
+        self.assertEqual(len(self._pn(self.p1, "certificate_issued")), 0)
+        self.assertIsNotNone(db.approve_certificate_for_course(self.teacher_id, self.student_id, self.course_id, "ok")["certificate_code"])
         self.assertEqual(len(self._pn(self.p1, "certificate_issued")), 1)
         # marking another module again must not re-notify
         db.update_module_completion(

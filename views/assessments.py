@@ -8,7 +8,8 @@ from streamlit.errors import StreamlitAPIException
 import database.data as db
 from database.quiz_content import LEVELS, QUIZ_BANK
 from utils.email_otp import send_quiz_progress_email
-from utils.parent_notifications import send_to_linked_parents
+from utils.notification_dispatch import submit_email_task
+from utils.parent_notifications import send_to_parent_addresses
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
 
 
@@ -106,6 +107,9 @@ if selected_level > unlocked_level or selected_level < 1:
     st.session_state[level_state_key] = selected_level
 
 st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
+st.markdown(
+    '<div id="diagnostic-level-marker"></div>', unsafe_allow_html=True
+)
 level_columns = st.columns(4)
 for level, column in enumerate(level_columns, start=1):
     with column:
@@ -283,28 +287,15 @@ elif submit_quiz:
         notification_status = ""
         notification_kind = ""
 
-        if not saved_attempt["duplicate"]:
-            delivery = send_to_linked_parents(
-                student_id,
-                send_quiz_progress_email,
-                student_name=student["name"],
-                quiz_name=f"{topic_choice} · Level {selected_level} – {LEVELS[selected_level]}",
-                score=correct_count,
-                total=10,
-                percentage=pct,
+        if saved_attempt["duplicate"]:
+            notification_status = "This attempt was already recorded; no duplicate notification was sent."
+            notification_kind = "info"
+        else:
+            notification_status = (
+                "Quiz result notification queued for the student and linked guardians. "
+                "Inbox delivery time is controlled by the email provider."
             )
-            if not delivery["linked"]:
-                notification_status = "No registered parent email is linked to this account, so no quiz notification was sent."
-                notification_kind = "info"
-            elif delivery["failed"]:
-                notification_status = (
-                    "Quiz results were saved, but one or more linked guardian "
-                    "notifications could not be delivered."
-                )
-                notification_kind = "warning"
-            else:
-                notification_status = "Quiz progress update sent to linked guardians."
-                notification_kind = "success"
+            notification_kind = "info"
 
         attempt_result["notification_status"] = notification_status
         attempt_result["notification_kind"] = notification_kind

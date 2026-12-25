@@ -14,6 +14,7 @@ from database.data import (
 )
 from utils.config import get_config_value
 from utils.email_otp import generate_otp, send_otp_email
+from utils.session_roles import clear_other_role_sessions
 
 RESET_OTP_EXPIRY_SECONDS = 5 * 60
 RESET_OTP_MAX_ATTEMPTS = 5
@@ -47,8 +48,12 @@ with col_center:
                 else None
             )
             if demo_user:
+                clear_other_role_sessions(st.session_state, "student")
                 st.session_state["logged_in"] = True
                 st.session_state["user"] = demo_user
+                from utils.session_token import issue_student_token
+                st.session_state["auth_token"] = issue_student_token(
+                    demo_user["id"])
                 st.success("🎉 Logged in successfully! Loading dashboard...")
                 st.rerun()
             elif not DEMO_STUDENT_EMAIL or not DEMO_STUDENT_PASSWORD:
@@ -70,8 +75,12 @@ with col_center:
         else:
             student = login_student(email, password)
             if student:
+                clear_other_role_sessions(st.session_state, "student")
                 st.session_state["logged_in"] = True
                 st.session_state["user"] = student
+                from utils.session_token import issue_student_token
+                st.session_state["auth_token"] = issue_student_token(
+                    student["id"])
                 st.success(f"🎉 Welcome back, {student['name']}!")
                 st.rerun()
             else:

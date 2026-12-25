@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import database.data as db
+from utils.notification_dispatch import wait_for_email_tasks
 import utils.remedial_gen as rg
 
 
@@ -71,6 +72,7 @@ class RemedialR4Tests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -104,11 +106,13 @@ class RemedialR4Tests(unittest.TestCase):
             "WHERE quiz_id = ? ORDER BY position, id", (self.quiz_id,)).fetchall()
         conn.close()
         # s1 confirmed weakness: misses Q0,Q1 (two attempts)
+        self._ensure_topic_resources(self.topic, self.s1)
         for _ in range(2):
             ans = {str(q): (_wrong(c) if i in (0, 1) else c)
                    for i, (q, c) in enumerate(self.qrows)}
             db.submit_topic_quiz_attempt(self.s1, self.quiz_id, ans)
         # s2 weakness on the SAME quiz but different questions (Q2,Q3)
+        self._ensure_topic_resources(self.topic, self.s2)
         for _ in range(2):
             ans = {str(q): (_wrong(c) if i in (2, 3) else c)
                    for i, (q, c) in enumerate(self.qrows)}
@@ -116,6 +120,7 @@ class RemedialR4Tests(unittest.TestCase):
         self.plan = db.get_or_create_remedial_plan(self.s1, self.topic)
 
     def tearDown(self):
+        wait_for_email_tasks()
         for n, v in self._demo.items():
             setattr(db, n, v)
         self._patcher.stop()
@@ -157,6 +162,32 @@ class RemedialR4Tests(unittest.TestCase):
         return retest
 
     # ================= Finding 1: latest cycle evidence =================
+
+    def _ensure_topic_resources(self, topic_id, student_id=None):
+        """Create/complete required Batch 2 resources for topic so quiz is allowed."""
+        sid = student_id or self.s1
+        conn = db.get_connection()
+        cur = conn.cursor()
+        # find enrollment
+        row = cur.execute("""SELECT e.id FROM enrollments e JOIN course_topics t ON 1=1
+            JOIN course_chapters ch ON ch.id=t.chapter_id AND ch.course_id=e.course_id
+            WHERE t.id=? AND e.student_id=?""", (topic_id, sid)).fetchone()
+        if not row:
+            conn.close(); return
+        eid = row[0]
+        existing = {(r[0] or '').strip().lower() for r in cur.execute("SELECT category FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()}
+        for cat, rtype, title in [("notes","document","Notes"),("videos","video","Video"),("examples","link","Example"),("exercises","reading","Exercise")]:
+            if cat not in existing:
+                cur.execute("INSERT INTO topic_resources (topic_id,resource_type,title,category) VALUES (?,?,?,?)", (topic_id, rtype, title, cat))
+        conn.commit()
+        rids = [r[0] for r in cur.execute("SELECT id FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()]
+        for rid in rids:
+            cur.execute("""INSERT OR IGNORE INTO topic_resource_progress
+                (student_id,enrollment_id,resource_id,completed,completed_at)
+                VALUES (?,?,?,1,CURRENT_TIMESTAMP)""", (sid, eid, rid))
+            cur.execute("""UPDATE topic_resource_progress SET completed=1, completed_at=CURRENT_TIMESTAMP
+                WHERE student_id=? AND enrollment_id=? AND resource_id=?""", (sid, eid, rid))
+        conn.commit(); conn.close()
 
     def test_cycle0_lesson_uses_original_misses(self):
         captured, (p1, p2) = self._capture_gemini(_gemini_lesson_json())
@@ -310,6 +341,7 @@ class RemedialR4Tests(unittest.TestCase):
     def test_cooldown_scoped_per_plan(self):
         # complete topic 1 so topic 2 unlocks (Phase 1 sequential rules)
         perfect = {str(q): c for q, c in self.qrows}
+        self._ensure_topic_resources(self.topic, self.s1)
         db.submit_topic_quiz_attempt(self.s1, self.quiz_id, perfect)
         # second topic + plan for the same student
         topic2 = db.create_course_topic(
@@ -322,6 +354,7 @@ class RemedialR4Tests(unittest.TestCase):
             "SELECT id, correct_answer FROM topic_quiz_questions "
             "WHERE quiz_id=? ORDER BY position,id", (quiz2,)).fetchall()
         conn.close()
+        self._ensure_topic_resources(topic2, self.s1)
         for _ in range(2):
             ans = {str(q): (_wrong(c) if i in (0, 1) else c)
                    for i, (q, c) in enumerate(q2rows)}

@@ -170,18 +170,28 @@ def _validate_lesson(data, level):
     }
 
 
+def _normalize_language(language):
+    lang = str(language or "English").strip().lower()
+    if lang in {"hi", "hindi"}:
+        return "Hindi"
+    if lang in {"mr", "marathi"}:
+        return "Marathi"
+    return "English"
+
+
 def generate_level_lesson(context):
     """Generate one personalized lesson for a remedial level.
 
     context keys: topic_title, chapter_title, course_title, level,
     notes, important_concepts, evidence (list of missed-question dicts
     with prompt/selected_text/correct_text/explanation), resources
-    (verified {type,title,url} only).
+    (verified {type,title,url} only), language (English/Hindi/Marathi).
     Returns a validated lesson dict or None on any failure.
     """
     level = context.get("level")
     if level not in LEVEL_NAMES:
         return None
+    language = _normalize_language(context.get("language"))
     evidence_lines = []
     for e in (context.get("evidence") or [])[:5]:
         evidence_lines.append(
@@ -196,7 +206,8 @@ def generate_level_lesson(context):
     ]
     system = (
         "You are an expert tutor writing remedial lesson content. "
-        "Output ONLY a single JSON object — no markdown fences, no commentary."
+        "Output ONLY a single JSON object - no markdown fences, no commentary. "
+        f"Write all student-facing lesson text in {language}. Keep JSON keys/IDs unchanged."
     )
     prompt = f"""Write a {LEVEL_NAMES[level]}-level remedial lesson for the course topic
 "{context.get('topic_title','')}" (chapter "{context.get('chapter_title','')}",
@@ -231,7 +242,8 @@ Return JSON with this exact shape:
 }}
 Rules: simple student-friendly language; adapt to the specific mistakes above;
 use NEW examples, never repeat the original lesson verbatim; the check must
-have exactly 4 options and one unambiguous correct answer."""
+have exactly 4 options and one unambiguous correct answer.
+Student-facing language must match the requested language. Keep JSON keys/IDs unchanged."""
     data, error = _gemini_json(system, prompt)
     if error:
         return None
@@ -298,11 +310,13 @@ def generate_retest_questions(context, forbidden_prompts):
     """Generate exactly 10 fresh, distinct MCQs for a remedial retest.
 
     context keys: topic_title, chapter_title, course_title, notes,
-    important_concepts, evidence, resources (as in generate_level_lesson).
-    forbidden_prompts: every question prompt the student could have seen —
+    important_concepts, evidence, resources (as in generate_level_lesson),
+    language (English/Hindi/Marathi).
+    forbidden_prompts: every question prompt the student could have seen -
     the original topic quiz AND all earlier remedial retests.
     Returns a list of 10 validated questions or None on any failure.
     """
+    language = _normalize_language(context.get("language"))
     evidence_lines = []
     for e in (context.get("evidence") or [])[:8]:
         evidence_lines.append(
@@ -310,8 +324,8 @@ def generate_retest_questions(context, forbidden_prompts):
         )
     system = (
         "You are an exam setter creating a fresh practice quiz. "
-        "Output ONLY a JSON array of question objects — no markdown, "
-        "no commentary."
+        "Output ONLY a JSON array of question objects - no markdown, no commentary. "
+        f"Write all question prompts/options/explanations in {language}. Keep JSON keys/IDs unchanged."
     )
     forbidden = "\n".join(f"- {p}" for p in forbidden_prompts[:60]) or "- none"
     prompt = f"""Create exactly {RETEST_SIZE} NEW multiple-choice questions
@@ -334,7 +348,8 @@ Return a JSON array of {RETEST_SIZE} objects, each:
 {{"prompt": "question text", "options": ["opt1","opt2","opt3","opt4"],
  "correct_answer": "A", "explanation": "why the correct option is right"}}
 correct_answer must be A, B, C or D matching the option position.
-Questions must be distinct from each other and test the weak concepts above."""
+Questions must be distinct from each other and test the weak concepts above.
+Student-facing language must match the requested language."""
 
     forbidden_norms = _forbidden_index(forbidden_prompts)
     for _ in range(_RETEST_ATTEMPTS):

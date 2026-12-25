@@ -1,6 +1,7 @@
 import streamlit as st
 import importlib
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
+from utils.formatting import fmt_marks
 import database.data as db
 
 if not hasattr(db, "get_student_certificates"):
@@ -51,11 +52,34 @@ else:
 
 def render_certificate_card(cert):
     """Renders a beautifully styled, printable institutional certificate."""
-    cert_html = f"""<div style="background: #ffffff; border: 8px double #d97706; border-radius: 18px; padding: 40px 32px; margin-bottom: 24px; box-shadow: 0 8px 30px rgba(0,0,0,0.06); text-align: center; position: relative; font-family: 'Georgia', serif;">
-<div style="position: absolute; top: 16px; left: 24px; font-size: 0.82rem; font-family: sans-serif; color: #64748b; font-weight: 700; letter-spacing: 1px;">
+    exam_line = ""
+    if cert.get("exam_result"):
+        exam_line = (
+            f'<div style="background:#eff6ff;border:1px solid #bfdbfe;'
+            f'border-radius:10px;display:inline-block;padding:8px 18px;'
+            f'margin:-14px 0 20px;font-family:sans-serif;">'
+            f'<span style="color:#64748b;font-size:.82rem;font-weight:700;">'
+            f'Final Examination:</span> '
+            f'<b style="color:#1d4ed8;">'
+            f'{cert["exam_result"]} • {fmt_marks(cert.get("exam_total_awarded") or 0)}/'
+            f'{fmt_marks(cert.get("exam_total_max") or 70)} • '
+            f'{fmt_marks(cert.get("exam_percentage") or 0)}%</b></div>'
+        )
+    cert_html = f"""<style>
+@media (max-width: 640px) {{
+    .cert-card {{ padding: 22px 14px !important; }}
+    .cert-card h1 {{ font-size: 1.45rem !important; letter-spacing: 0.5px !important; }}
+    .cert-card .cert-student {{ font-size: 1.35rem !important; padding: 0 8px 4px 8px !important; }}
+    .cert-card .cert-sigs {{ flex-wrap: wrap !important; gap: 20px !important; justify-content: center !important; }}
+    .cert-card .cert-hash {{ word-break: break-all; }}
+    .cert-card .cert-corner {{ position: static !important; display: inline-block; margin: 2px 10px 2px 0; }}
+}}
+</style>
+<div class="cert-card" style="background: #ffffff; border: 8px double #d97706; border-radius: 18px; padding: 40px 32px; margin-bottom: 24px; box-shadow: 0 8px 30px rgba(0,0,0,0.06); text-align: center; position: relative; font-family: 'Georgia', serif;">
+<div class="cert-corner" style="position: absolute; top: 16px; left: 24px; font-size: 0.82rem; font-family: sans-serif; color: #64748b; font-weight: 700; letter-spacing: 1px;">
 VERIFIED CREDENTIAL ID: <span style="color: #0f172a;">{cert['certificate_code']}</span>
 </div>
-<div style="position: absolute; top: 16px; right: 24px; font-size: 0.82rem; font-family: sans-serif; color: #059669; font-weight: 700;">
+<div class="cert-corner" style="position: absolute; top: 16px; right: 24px; font-size: 0.82rem; font-family: sans-serif; color: #059669; font-weight: 700;">
 ✓ SHA256 BLOCK-VALIDATED
 </div>
 
@@ -75,7 +99,7 @@ CERTIFICATE OF COMPLETION
 This hereby certifies and formally acknowledges that
 </div>
 
-<div style="font-size: 2rem; color: #4f46e5; font-weight: 800; font-family: sans-serif; border-bottom: 2px solid #cbd5e1; display: inline-block; padding: 0 40px 6px 40px; margin-bottom: 14px;">
+<div class="cert-student" style="font-size: 2rem; color: #4f46e5; font-weight: 800; font-family: sans-serif; border-bottom: 2px solid #cbd5e1; display: inline-block; padding: 0 40px 6px 40px; margin-bottom: 14px;">
 {cert['student_name']}
 </div>
 
@@ -85,12 +109,14 @@ has successfully fulfilled all rigorous lesson, diagnostic assessment, and full 
 <b style="color: #0f172a; font-size: 1.25rem;">{cert['course_title']}</b>
 </div>
 
+{exam_line}
+
 <div style="background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 12px; display: inline-block; padding: 8px 24px; margin-bottom: 28px; font-family: sans-serif;">
 <span style="font-size: 0.85rem; color: #64748b; font-weight: 600;">Academic Distinction:</span>
 <b style="color: #d97706; font-size: 0.95rem; margin-left: 6px;">⭐ {cert['grade_honors']}</b>
 </div>
 
-<div style="display: flex; justify-content: space-around; align-items: flex-end; margin-top: 20px; padding-top: 20px; border-top: 1px solid #f1f5f9; font-family: sans-serif;">
+<div class="cert-sigs" style="display: flex; justify-content: space-around; align-items: flex-end; margin-top: 20px; padding-top: 20px; border-top: 1px solid #f1f5f9; font-family: sans-serif;">
 <div style="text-align: center;">
 <div style="font-family: 'Brush Script MT', cursive, sans-serif; font-size: 1.5rem; color: #1e293b; margin-bottom: 2px;">
 Dr. Sarah Jenkins
@@ -115,7 +141,7 @@ Prof. Rajesh Sharma
 </div>
 </div>
 
-<div style="display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 12px; border-top: 1px solid #f8fafc; font-family: sans-serif; font-size: 0.75rem; color: #94a3b8;">
+<div class="cert-hash" style="display: flex; justify-content: space-between; align-items: center; margin-top: 24px; padding-top: 12px; border-top: 1px solid #f8fafc; font-family: sans-serif; font-size: 0.75rem; color: #94a3b8; flex-wrap: wrap; gap: 6px;">
 <div>Issued Date: <b style="color: #64748b;">{cert['issue_date']}</b></div>
 <div>Integrity Hash: <code style="background: #f1f5f9; padding: 2px 6px; border-radius: 4px; color: #475569;">{cert['verification_hash']}</code></div>
 </div>
@@ -135,6 +161,14 @@ Prof. Rajesh Sharma
     .student {{ font-size: 32px; color: #4f46e5; font-family: sans-serif; font-weight: bold; border-bottom: 2px solid #cbd5e1; display: inline-block; padding: 0 40px 6px; margin: 20px 0; }}
     .course {{ font-size: 24px; color: #0f172a; font-weight: bold; font-family: sans-serif; }}
     .footer {{ display: flex; justify-content: space-between; margin-top: 60px; font-family: sans-serif; }}
+    @media (max-width: 640px) {{
+        body {{ padding: 16px; }}
+        .cert-box {{ padding: 28px 14px; border-width: 6px; }}
+        h1 {{ font-size: 26px; }}
+        .student {{ font-size: 22px; padding: 0 10px 4px; }}
+        .course {{ font-size: 18px; }}
+        .footer {{ flex-direction: column; gap: 14px; align-items: center; }}
+    }}
 </style>
 </head>
 <body>
@@ -145,6 +179,7 @@ Prof. Rajesh Sharma
     <div class="student">{cert['student_name']}</div>
     <p style="font-family: sans-serif; font-size: 16px; color: #334155;">has fulfilled all requirements and mastered the curriculum for</p>
     <div class="course">{cert['course_title']}</div>
+    <p style="margin-top:12px;font-family:sans-serif;color:#1d4ed8;font-weight:bold;">Final Examination: {cert.get('exam_result') or 'PASS'} • {fmt_marks(cert.get('exam_total_awarded') or 0)}/{fmt_marks(cert.get('exam_total_max') or 70)} • {fmt_marks(cert.get('exam_percentage') or 0)}%</p>
     <p style="margin-top: 20px; font-family: sans-serif; color: #d97706; font-weight: bold;">⭐ {cert['grade_honors']}</p>
     <div class="footer">
         <div><b>Dr. Sarah Jenkins</b><br><small>Director of Curriculum</small></div>
@@ -165,6 +200,18 @@ Prof. Rajesh Sharma
             use_container_width=True,
             key=f"dl_cert_{cert['id']}"
         )
+        try:
+            from utils.certificate_pdf import build_certificate_pdf
+            st.download_button(
+                label="📄 Download Certificate (PDF)",
+                data=build_certificate_pdf(cert),
+                file_name=f"LearnAI_Certificate_{cert['certificate_code']}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key=f"dl_cert_pdf_{cert['id']}"
+            )
+        except Exception as _pdf_err:
+            st.caption(f"PDF export unavailable: {_pdf_err}")
     with col_d2:
         st.caption(f"🔒 Tamper-evident credential verification code: **{cert['certificate_code']}**")
 
@@ -201,6 +248,7 @@ with tab_verify:
                 <div style="font-weight: 800; color: #166534; font-size: 1.05rem;">Student: {res['student_name']}</div>
                 <div style="color: #15803d; font-size: 0.95rem; margin-top: 4px;">Curriculum: <b>{res['course_title']}</b> ({res['level']})</div>
                 <div style="color: #4b5563; font-size: 0.85rem; margin-top: 4px;">Distinction: <b>{res['grade_honors']}</b></div>
+                <div style="color: #1d4ed8; font-size: 0.85rem; margin-top: 4px;">Final Examination: <b>{res.get('exam_result') or 'PASS'} • {fmt_marks(res.get('exam_total_awarded') or 0)}/{fmt_marks(res.get('exam_total_max') or 70)} • {fmt_marks(res.get('exam_percentage') or 0)}%</b></div>
                 <div style="color: #6b7280; font-size: 0.8rem; margin-top: 6px;">Issue Date: {res['issue_date']} • Hash: <code>{res['verification_hash']}</code></div>
             </div>
             """, unsafe_allow_html=True)

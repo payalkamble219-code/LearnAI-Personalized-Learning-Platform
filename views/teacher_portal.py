@@ -7,6 +7,7 @@ import importlib
 from datetime import date
 from pypdf import PdfReader
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
+from utils.formatting import fmt_marks
 from utils.config import get_config_value
 import pandas as pd
 from utils import assignment_eval
@@ -16,6 +17,7 @@ from utils.course_generation import (
     validate_course_outline,
 )
 import database.data as db
+from utils.session_roles import clear_other_role_sessions
 
 DEMO_TEACHER_EMAIL = get_config_value("LEARNAI_DEMO_TEACHER_EMAIL")
 DEMO_TEACHER_PASSWORD = get_config_value("LEARNAI_DEMO_TEACHER_PASSWORD")
@@ -111,8 +113,12 @@ if not st.session_state.get("teacher_logged_in"):
                     else:
                         teacher_data = authenticate_teacher(t_email, t_password)
                         if teacher_data:
+                            clear_other_role_sessions(st.session_state, "teacher")
                             st.session_state["teacher_logged_in"] = True
                             st.session_state["teacher_user"] = teacher_data
+                            from utils.session_token import issue_portal_token
+                            st.session_state["auth_token"] = issue_portal_token(
+                                "teacher", tid=teacher_data["id"])
                             st.success(f"Welcome back, {teacher_data['name']}!")
                             st.rerun()
                         else:
@@ -123,8 +129,12 @@ if not st.session_state.get("teacher_logged_in"):
                 if DEMO_TEACHER_EMAIL and DEMO_TEACHER_PASSWORD:
                     teacher_data = authenticate_teacher(DEMO_TEACHER_EMAIL, DEMO_TEACHER_PASSWORD)
                     if teacher_data:
+                        clear_other_role_sessions(st.session_state, "teacher")
                         st.session_state["teacher_logged_in"] = True
                         st.session_state["teacher_user"] = teacher_data
+                        from utils.session_token import issue_portal_token
+                        st.session_state["auth_token"] = issue_portal_token(
+                            "teacher", tid=teacher_data["id"])
                         st.success("Signed in to the demo teacher account!")
                         st.rerun()
                 else:
@@ -172,8 +182,10 @@ if not st.session_state.get("teacher_logged_in"):
 # -------------------------------------------------------------
 teacher = st.session_state.get("teacher_user", {})
 if not isinstance(teacher, dict) or type(teacher.get("id")) is not int:
+    st.session_state["_auth_bridge_clear"] = True
     st.session_state["teacher_logged_in"] = False
     st.session_state["teacher_user"] = None
+    st.session_state.pop("auth_token", None)
     st.error("Your instructor session is invalid. Please sign in again.")
     st.stop()
 teacher_id = teacher["id"]
@@ -215,8 +227,10 @@ with col_h2:
         st.rerun()
 with col_h3:
     if st.button("🚪 Instructor Sign Out", use_container_width=True, type="secondary"):
+        st.session_state["_auth_bridge_clear"] = True
         st.session_state["teacher_logged_in"] = False
         st.session_state["teacher_user"] = None
+        st.session_state.pop("auth_token", None)
         st.rerun()
 
 # Notification panel
@@ -828,6 +842,10 @@ with tab_courses:
                             resource_type = st.selectbox(
                                 "Resource type", ["link", "video", "document"]
                             )
+                            resource_category = st.selectbox(
+                                "Resource category",
+                                ["Notes", "Videos", "Examples", "Exercises"],
+                            )
                             resource_title = st.text_input("Resource title")
                             resource_url = st.text_input("HTTPS URL (for links/videos)")
                             uploaded_resource = st.file_uploader(
@@ -849,11 +867,13 @@ with tab_courses:
                                         teacher_id, topic["id"], resource_type, resource_title,
                                         original_filename=uploaded_resource.name,
                                         mime_type=mime_type, content=resource_bytes,
+                                        category=resource_category.lower(),
                                     )
                                 else:
                                     db.save_topic_resource(
                                         teacher_id, topic["id"], resource_type,
                                         resource_title, url=resource_url,
+                                        category=resource_category.lower(),
                                     )
                             except (ValueError, PermissionError, sqlite3.Error) as error:
                                 st.error(str(error))
@@ -1700,7 +1720,7 @@ with tab_progress:
                             "Student": row["student_name"],
                             "Quiz": row["quiz_title"],
                             "Score": f"{row['score']}/{row['total_marks']}",
-                            "Percentage": f"{row['percentage']}%",
+                            "Percentage": f"{fmt_marks(row['percentage'])}%",
                             "Passed": row["passed"],
                             "Attempted": row["attempted_at"],
                         } for row in quiz_attempt_rows], use_container_width=True)
@@ -1962,8 +1982,8 @@ with tab_ai_tools:
 
                 if detail["status"] == "checked":
                     st.markdown(
-                        f"**Published result:** {detail['total_awarded']}/"
-                        f"{detail['total_max']} marks"
+                        f"**Published result:** {fmt_marks(detail['total_awarded'])}/"
+                        f"{fmt_marks(detail['total_max'])} marks"
                         + (f" — {detail['feedback']}" if detail.get("feedback") else "")
                     )
                     for i, q in enumerate(detail["questions"], 1):
@@ -1973,7 +1993,7 @@ with tab_ai_tools:
                         )
                         st.caption(f"Student answer: {html.escape(str(q['student_answer'] or '(blank)')[:300])}")
                         st.caption(
-                            f"Awarded: {q['awarded_marks']}/{q['marks']}m"
+                            f"Awarded: {fmt_marks(q['awarded_marks'])}/{fmt_marks(q['marks'])}m"
                             + (f" • Note: {html.escape(str(q['teacher_note']))}" if q.get("teacher_note") else "")
                         )
                     continue

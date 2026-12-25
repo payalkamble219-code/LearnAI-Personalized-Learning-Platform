@@ -373,6 +373,59 @@ def apply_custom_theme():
         font-family: 'JetBrains Mono', monospace !important;
         font-size: 0.9rem !important;
     }
+
+    /* =========================================================
+       9. MOBILE RESPONSIVENESS (<= 640px only — desktop untouched)
+       ========================================================= */
+    @media (max-width: 640px) {
+        /* Card-based column layouts (e.g. dashboard tracks + insights)
+           stack into a single column instead of squeezing side-by-side. */
+        [data-testid="stHorizontalBlock"]:has(.learnai-card) {
+            flex-wrap: wrap !important;
+            row-gap: 14px !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(.learnai-card) > div {
+            flex: 1 1 100% !important;
+            min-width: 0 !important;
+        }
+
+        /* Metric card rows wrap into a 2-per-row grid. */
+        [data-testid="stHorizontalBlock"]:has(.metric-box) {
+            flex-wrap: wrap !important;
+            row-gap: 10px !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(.metric-box) > div {
+            flex: 1 1 40% !important;
+            min-width: 0 !important;
+        }
+
+        /* Final exam question palette: the 7-across button row wraps
+           into a readable ~3-per-row grid. Marker is emitted by
+           views/courses.py immediately before st.columns(7). */
+        [data-testid="stMarkdownContainer"]:has(#exam-palette-marker)
+            + [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            row-gap: 8px !important;
+        }
+        [data-testid="stMarkdownContainer"]:has(#exam-palette-marker)
+            + [data-testid="stHorizontalBlock"] > div {
+            flex: 1 1 30% !important;
+            min-width: 0 !important;
+        }
+
+        /* Diagnostic level picker: 4-across buttons -> 2x2 grid.
+           Marker is emitted by views/assessments.py. */
+        [data-testid="stMarkdownContainer"]:has(#diagnostic-level-marker)
+            + [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            row-gap: 8px !important;
+        }
+        [data-testid="stMarkdownContainer"]:has(#diagnostic-level-marker)
+            + [data-testid="stHorizontalBlock"] > div {
+            flex: 1 1 45% !important;
+            min-width: 0 !important;
+        }
+    }
     </style>
     """, unsafe_allow_html=True)
 
@@ -396,4 +449,5 @@ def render_sidebar_header():
 
             if st.button("🚪 Sign Out", key="sidebar_logout_btn", use_container_width=True, type="secondary"):
                 st.session_state.clear()
+                st.session_state["_auth_bridge_clear"] = True
                 st.rerun()

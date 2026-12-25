@@ -35,11 +35,8 @@ def _long(prompt, marks=10):
 
 
 def _seventy_mark_paper(prefix="Q"):
-    """5 MCQ x2 + 6 short x5 + 3 long x10 = 70 marks."""
-    qs = [_mcq(f"{prefix} mcq {i}") for i in range(5)]
-    qs += [_short(f"{prefix} short {i}") for i in range(6)]
-    qs += [_long(f"{prefix} long {i}") for i in range(3)]
-    return qs
+    """35 MCQs x2 marks = 70 marks."""
+    return [_mcq(f"{prefix} mcq {i}") for i in range(35)]
 
 
 class FinalExamF1Tests(unittest.TestCase):
@@ -56,6 +53,7 @@ class FinalExamF1Tests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -121,9 +119,9 @@ class FinalExamF1Tests(unittest.TestCase):
         self.assertEqual(len(papers), 1)
         self.assertEqual(papers[0]["status"], "draft")
         self.assertEqual(papers[0]["total_marks"], 70)
-        self.assertEqual(papers[0]["question_count"], 14)
+        self.assertEqual(papers[0]["question_count"], 35)
         qs = db.get_exam_questions(pid, self.t1)
-        self.assertEqual(len(qs), 14)
+        self.assertEqual(len(qs), 35)
         self.assertEqual(sum(q["marks"] for q in qs), 70)
         self.assertTrue(all(q["answer_key"] or q["model_answer"] for q in qs))
 
@@ -177,20 +175,18 @@ class FinalExamF1Tests(unittest.TestCase):
             self.t1, self.c_skill, "Exam", _seventy_mark_paper())
         qs = db.get_exam_questions(pid, self.t1)
         qid = qs[0]["id"]
-        db.update_exam_question(qid, self.t1, prompt="Edited?", marks=4)
-        paper = [p for p in db.get_exam_papers_for_teacher(self.t1)
-                 if p["id"] == pid][0]
-        self.assertEqual(paper["total_marks"], 72)  # 70 - 2 + 4
-        db.delete_exam_question(qid, self.t1)
-        paper = [p for p in db.get_exam_papers_for_teacher(self.t1)
-                 if p["id"] == pid][0]
-        self.assertEqual(paper["total_marks"], 68)  # 72 - 4
-        self.assertEqual(paper["question_count"], 13)
-        # Manual add keeps total in sync
-        db.add_exam_question(pid, self.t1, _mcq("manual", marks=2))
+        db.update_exam_question(qid, self.t1, prompt="Edited?")
         paper = [p for p in db.get_exam_papers_for_teacher(self.t1)
                  if p["id"] == pid][0]
         self.assertEqual(paper["total_marks"], 70)
+        with self.assertRaises(ValueError):
+            db.update_exam_question(qid, self.t1, marks=4)
+        with self.assertRaises(ValueError):
+            db.delete_exam_question(qid, self.t1)
+        paper = next(p for p in db.get_exam_papers_for_teacher(self.t1)
+                     if p["id"] == pid)
+        self.assertEqual(paper["total_marks"], 70)
+        self.assertEqual(paper["question_count"], 35)
 
     # ---------- status transitions ----------
 
@@ -203,13 +199,11 @@ class FinalExamF1Tests(unittest.TestCase):
         return pid
 
     def test_publish_requires_exact_70(self):
-        pid = db.create_exam_paper_draft(
-            self.t1, self.c_skill, "Exam", _seventy_mark_paper())
-        qs = db.get_exam_questions(pid, self.t1)
-        db.delete_exam_question(qs[-1]["id"], self.t1)  # drops 10 marks
-        db.set_exam_paper_status(pid, self.t1, "approved")
+        bad = _seventy_mark_paper()
+        bad = bad[:34]
         with self.assertRaises(ValueError):
-            db.set_exam_paper_status(pid, self.t1, "published")
+            db.create_exam_paper_draft(
+                self.t1, self.c_skill, "Exam", bad)
 
     def test_draft_cannot_be_published_directly(self):
         pid = db.create_exam_paper_draft(
@@ -277,10 +271,16 @@ class FinalExamF1Tests(unittest.TestCase):
 
     def test_student_sees_only_published_without_keys(self):
         pid = self._published_paper()
+        # The DAO enforces topic-completion eligibility: s1 must finish the
+        # syllabus before the paper is returned at all.
+        self.assertIsNone(
+            db.get_published_exam_for_student(self.s1, self.c_skill))
+        db.set_topic_completion(self.s1, self.topic, True)
+        db.set_topic_completion(self.s1, self.topic2, True)
         paper = db.get_published_exam_for_student(self.s1, self.c_skill)
         self.assertIsNotNone(paper)
         self.assertEqual(paper["id"], pid)
-        self.assertEqual(len(paper["questions"]), 14)
+        self.assertEqual(len(paper["questions"]), 35)
         for q in paper["questions"]:
             self.assertNotIn("answer_key", q)
             self.assertNotIn("model_answer", q)
@@ -354,26 +354,11 @@ class FinalExamF1Tests(unittest.TestCase):
     # ---------- AI generation ----------
 
     def _gemini_exam_json(self, n_chapters=1):
-        qs = []
-        for i in range(5):
-            qs.append({
-                "qtype": "mcq", "chapter": "Ch1", "topic": "Variables",
-                "prompt": f"G mcq {i}?", "options": ["a", "b", "c", "d"],
-                "answer_key": "A", "marks": 2,
-            })
-        for i in range(6):
-            qs.append({
-                "qtype": "short", "chapter": "Ch1", "topic": "Variables",
-                "prompt": f"G short {i}?", "model_answer": f"ans {i}",
-                "marking_guide": "guide", "marks": 5,
-            })
-        for i in range(3):
-            qs.append({
-                "qtype": "long", "chapter": "Ch1", "topic": "Variables",
-                "prompt": f"G long {i}?", "model_answer": f"ans {i}",
-                "marking_guide": "guide", "marks": 10,
-            })
-        return json.dumps(qs)
+        return json.dumps([{
+            "qtype": "mcq", "chapter": "Ch1", "topic": "Variables",
+            "prompt": f"G mcq {i}?", "options": ["a", "b", "c", "d"],
+            "answer_key": "A", "marks": 2,
+        } for i in range(35)])
 
     def test_generate_exam_questions_success(self):
         captured = {}
@@ -388,12 +373,38 @@ class FinalExamF1Tests(unittest.TestCase):
             questions, err = eg.generate_exam_questions(
                 "SkillC", outline, "Beginner")
         self.assertIsNone(err)
-        self.assertEqual(len(questions), 14)
+        self.assertEqual(len(questions), 35)
         self.assertEqual(sum(q["marks"] for q in questions), 70)
         self.assertIn("Ch1", captured["prompt"])
         self.assertIn("70", captured["prompt"])
         # chapter/topic titles carried for id resolution
         self.assertEqual(questions[0]["chapter_title"], "Ch1")
+
+    def test_generate_exam_questions_rejects_missing_syllabus_chapter(self):
+        with patch.object(eg, "get_config_value", return_value="k"):
+            outline = [{
+                "title": "Chapter One",
+                "learning_objectives": "One",
+                "topics": [{"title": "Topic One"}],
+            }, {
+                "title": "Chapter Two",
+                "learning_objectives": "Two",
+                "topics": [{"title": "Topic Two"}],
+            }]
+            raw = [{
+                "qtype": "mcq", "chapter": "Chapter One",
+                "prompt": f"M{i}", "options": ["a", "b", "c", "d"],
+                "answer_key": "A", "marks": 2,
+            } for i in range(35)]
+            with patch.object(
+                eg,
+                "call_gemini",
+                return_value=(json.dumps(raw), None),
+            ):
+                questions, error = eg.generate_exam_questions(
+                    "Two-Chapter Course", outline, "Mixed")
+        self.assertIsNone(questions)
+        self.assertEqual(error, "syllabus_coverage")
 
     def test_generate_exam_questions_failures(self):
         outline = db.get_course_outline(self.c_skill, teacher_id=self.t1)
@@ -409,7 +420,7 @@ class FinalExamF1Tests(unittest.TestCase):
         with patch.object(eg, "get_config_value", return_value="k"), \
                 patch.object(eg, "call_gemini", return_value=(bad_marks, None)):
             q, err = eg.generate_exam_questions("SkillC", outline)
-            self.assertEqual(err, "marks_total")
+            self.assertEqual(err, "question_count")
         with patch.object(eg, "get_config_value", return_value="k"), \
                 patch.object(eg, "call_gemini", return_value=(None, "quota")):
             q, err = eg.generate_exam_questions("SkillC", outline)

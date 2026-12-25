@@ -317,5 +317,6 @@ Digital Signature: SHA256-AUTHENTICATED-RECORD
 
     if st.button("Sign Out of LearnAI", type="secondary", use_container_width=True):
         st.session_state.clear()
+        st.session_state["_auth_bridge_clear"] = True
         st.success("Signed out successfully.")
         st.rerun()

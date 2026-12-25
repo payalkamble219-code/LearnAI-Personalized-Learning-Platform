@@ -16,6 +16,9 @@ from utils.config import get_config_value
 from utils.question_paper_gen import _extract_json_array
 
 EXAM_TOTAL_MARKS = 70
+EXAM_QUESTION_COUNT = 35
+EXAM_QUESTION_MARKS = 2
+GENERATION_MAX_RETRIES = 3
 QTYPE_LABELS = {
     "mcq": "Multiple choice (4 options A-D)",
     "short": "Short answer (1-3 sentences)",
@@ -84,69 +87,67 @@ Syllabus (cover EVERY chapter proportionally):
 {syllabus}
 
 Requirements:
-- Exactly {EXAM_TOTAL_MARKS} total marks across all questions.
-- Mix of question types: "mcq" (4 options, 2 marks each), "short"
-  (5 marks each), "long" (10 marks each). Adjust counts so the marks sum
-  to exactly {EXAM_TOTAL_MARKS}.
+- Exactly {EXAM_QUESTION_COUNT} questions.
+- Every question must have "qtype": "mcq".
+- Exactly four options A, B, C, and D for every question.
+- Exactly 2 marks for every question.
+- Exactly {EXAM_TOTAL_MARKS} total marks.
+- No short-answer, long-answer, descriptive, or essay questions.
+- Exactly one correct answer key for every question: "A", "B", "C", or "D".
 - Distribute questions across all chapters/modules — every one must appear.
 - University-level difficulty appropriate for a final exam.
 
 Each question object must have:
-- "qtype": "mcq" | "short" | "long"
+- "qtype": "mcq"
 - "chapter": exact chapter or module title from the syllabus above
 - "topic": the topic title it assesses (optional but preferred)
 - "prompt": the question text
-- "options": list of 4 strings (MCQ only)
-- "answer_key": correct option letter "A"-"D" (MCQ only)
-- "model_answer": concise ideal answer (required for short/long)
-- "marking_guide": bullet-style marking scheme (required for short/long)
-- "marks": integer marks for this question
+- "options": exactly a list of 4 non-empty option strings
+- "answer_key": exactly one correct option letter "A", "B", "C", or "D"
+- "marks": integer 2
 
 Return a JSON array only."""
 
 
 def _validate_exam_questions(raw: list) -> tuple[list[dict] | None, str | None]:
-    """Validate the raw Gemini array. Returns (questions, error)."""
-    if not isinstance(raw, list) or not raw:
+    """Strictly validate an AI-generated 35-question MCQ Final Exam."""
+    if not isinstance(raw, list):
         return None, "malformed"
+    if len(raw) != EXAM_QUESTION_COUNT:
+        return None, "question_count"
     questions = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
-        qtype = item.get("qtype")
-        if qtype not in QTYPE_LABELS:
-            qtype = "mcq" if item.get("options") else "short"
+            return None, "malformed"
+        if item.get("qtype") != "mcq":
+            return None, "mixed_question_types"
         prompt = str(item.get("prompt") or item.get("question") or "").strip()
         if not prompt:
-            continue
+            return None, "malformed"
         marks = item.get("marks")
-        if not isinstance(marks, int) or marks <= 0:
-            marks = {"mcq": 2, "short": 5, "long": 10}.get(qtype, 2)
+        if isinstance(marks, bool) or marks != EXAM_QUESTION_MARKS:
+            return None, "invalid_marks"
+        opts = item.get("options")
+        if not isinstance(opts, list) or len(opts) != 4:
+            return None, "invalid_options"
+        if any(not isinstance(o, str) or not o.strip() for o in opts):
+            return None, "invalid_options"
+        normalized_opts = [str(o).strip().lower() for o in opts]
+        if len(set(normalized_opts)) != len(opts):
+            return None, "invalid_options"
+        key = item.get("answer_key")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-D]", key.strip().upper()):
+            return None, "invalid_answer_key"
         q = {
-            "qtype": qtype,
+            "qtype": "mcq",
             "prompt": prompt,
-            "marks": marks,
+            "marks": EXAM_QUESTION_MARKS,
             "chapter_title": str(item.get("chapter") or "").strip() or None,
             "topic_title": str(item.get("topic") or "").strip() or None,
+            "options": [str(o).strip() for o in opts],
+            "answer_key": key.strip().upper(),
         }
-        if qtype == "mcq":
-            opts = item.get("options")
-            if not (isinstance(opts, list) and len(opts) >= 2):
-                continue
-            q["options"] = [str(o) for o in opts[:4]]
-            key = str(item.get("answer_key") or item.get("correct") or "").strip().upper()
-            q["answer_key"] = key[:1] if key else None
-            if not q["answer_key"]:
-                continue
-        else:
-            model = str(item.get("model_answer") or item.get("answer") or "").strip()
-            if not model:
-                continue
-            q["model_answer"] = model
-            q["marking_guide"] = str(item.get("marking_guide") or "").strip() or None
         questions.append(q)
-    if not questions:
-        return None, "malformed"
     if sum(q["marks"] for q in questions) != EXAM_TOTAL_MARKS:
         return None, "marks_total"
     return questions, None
@@ -173,22 +174,47 @@ def generate_exam_questions(
     if difficulty not in ("Easy", "Medium", "Hard", "Mixed"):
         difficulty = "Mixed"
 
-    try:
-        text, error = call_gemini(
-            api_key=api_key,
-            system_prompt=_SYSTEM,
-            contents=[{"role": "user", "parts": [{"text":
-                _build_prompt(course_title, syllabus, difficulty)}]}],
-        )
-    except Exception:
-        return None, "network"
-    if error or not text:
-        return None, error or "provider"
+    questions = None
+    last_error = "provider"
+    prompt = _build_prompt(course_title, syllabus, difficulty)
+    for _ in range(GENERATION_MAX_RETRIES):
+        try:
+            text, error = call_gemini(
+                api_key=api_key,
+                system_prompt=_SYSTEM,
+                contents=[{"role": "user", "parts": [{"text": prompt}]}],
+            )
+        except Exception:
+            return None, "network"
+        if error or not text:
+            last_error = error or "provider"
+            continue
 
-    raw = _extract_json_array(text)
-    if raw is None:
-        return None, "malformed"
-    questions, verr = _validate_exam_questions(raw)
-    if verr:
-        return None, verr
+        raw = _extract_json_array(text)
+        if raw is None:
+            last_error = "malformed"
+            continue
+        questions, verr = _validate_exam_questions(raw)
+        if verr:
+            last_error = verr
+            continue
+        break
+    if questions is None:
+        return None, last_error
+    syllabus_chapters = []
+    for chapter in outline or []:
+        title = str(chapter.get("title") or "").strip()
+        if title:
+            syllabus_chapters.append(title)
+    if syllabus_chapters:
+        covered = {
+            str(q.get("chapter_title") or "").strip().casefold()
+            for q in questions
+        }
+        missing = [
+            title for title in syllabus_chapters
+            if title.casefold() not in covered
+        ]
+        if missing:
+            return None, "syllabus_coverage"
     return questions, None

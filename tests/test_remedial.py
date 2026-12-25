@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import database.data as db
+from utils.notification_dispatch import wait_for_email_tasks
 
 
 def _question(prompt, correct="A", n_options=4):
@@ -36,6 +37,7 @@ class RemedialFoundationTests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -67,6 +69,7 @@ class RemedialFoundationTests(unittest.TestCase):
         self.quiz_id, self.qrows = self._quiz(self.topic, 4)
 
     def tearDown(self):
+        wait_for_email_tasks()
         for n, v in self._demo.items():
             setattr(db, n, v)
         self._patcher.stop()
@@ -85,6 +88,12 @@ class RemedialFoundationTests(unittest.TestCase):
     def _attempt(self, sid, quiz_id, qrows, wrong=()):
         ans = {str(qid): (_wrong(c) if i in wrong else c)
                for i, (qid, c) in enumerate(qrows)}
+        # ensure Batch 2 resource gate satisfied for the quiz's topic
+        conn = db.get_connection()
+        row = conn.execute("SELECT topic_id FROM topic_quizzes WHERE id=?", (quiz_id,)).fetchone()
+        conn.close()
+        if row:
+            self._ensure_topic_resources(row[0], sid)
         return db.submit_topic_quiz_attempt(sid, quiz_id, ans)
 
     def _make_weak(self, sid=None, wrong=(0, 1), times=2):
@@ -96,6 +105,32 @@ class RemedialFoundationTests(unittest.TestCase):
         return db.get_or_create_remedial_plan(self.s1, self.topic)
 
     # ---------- creation gating ----------
+
+    def _ensure_topic_resources(self, topic_id, student_id=None):
+        """Create/complete required Batch 2 resources for topic so quiz is allowed."""
+        sid = student_id or self.s1
+        conn = db.get_connection()
+        cur = conn.cursor()
+        # find enrollment
+        row = cur.execute("""SELECT e.id FROM enrollments e JOIN course_topics t ON 1=1
+            JOIN course_chapters ch ON ch.id=t.chapter_id AND ch.course_id=e.course_id
+            WHERE t.id=? AND e.student_id=?""", (topic_id, sid)).fetchone()
+        if not row:
+            conn.close(); return
+        eid = row[0]
+        existing = {(r[0] or '').strip().lower() for r in cur.execute("SELECT category FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()}
+        for cat, rtype, title in [("notes","document","Notes"),("videos","video","Video"),("examples","link","Example"),("exercises","reading","Exercise")]:
+            if cat not in existing:
+                cur.execute("INSERT INTO topic_resources (topic_id,resource_type,title,category) VALUES (?,?,?,?)", (topic_id, rtype, title, cat))
+        conn.commit()
+        rids = [r[0] for r in cur.execute("SELECT id FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()]
+        for rid in rids:
+            cur.execute("""INSERT OR IGNORE INTO topic_resource_progress
+                (student_id,enrollment_id,resource_id,completed,completed_at)
+                VALUES (?,?,?,1,CURRENT_TIMESTAMP)""", (sid, eid, rid))
+            cur.execute("""UPDATE topic_resource_progress SET completed=1, completed_at=CURRENT_TIMESTAMP
+                WHERE student_id=? AND enrollment_id=? AND resource_id=?""", (sid, eid, rid))
+        conn.commit(); conn.close()
 
     def test_confirmed_weakness_creates_plan(self):
         self._make_weak()

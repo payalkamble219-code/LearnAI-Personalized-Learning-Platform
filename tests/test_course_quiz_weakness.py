@@ -42,6 +42,7 @@ class CourseQuizWeaknessTests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -107,7 +108,34 @@ class CourseQuizWeaknessTests(unittest.TestCase):
             ans[str(qid)] = _wrong_option(correct) if i in wrong_indexes else correct
         return ans
 
+    def _ensure_resources_completed(self, student_id, topic_id):
+        conn = db.get_connection()
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT e.id FROM enrollments e JOIN course_topics t ON 1=1 "
+            "JOIN course_chapters ch ON ch.id=t.chapter_id AND ch.course_id=e.course_id "
+            "WHERE t.id=? AND e.student_id=?",
+            (topic_id, student_id)).fetchone()
+        if not row:
+            conn.close(); return
+        eid = row[0]
+        existing = {(r[0] or '').strip().lower() for r in cur.execute("SELECT category FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()}
+        for cat, rtype, title in [("notes","document","Notes"),("videos","video","Video"),("examples","link","Example"),("exercises","reading","Exercise")]:
+            if cat not in existing:
+                cur.execute("INSERT INTO topic_resources (topic_id,resource_type,title,category) VALUES (?,?,?,?)", (topic_id, rtype, title, cat))
+        conn.commit()
+        rids = [r[0] for r in cur.execute("SELECT id FROM topic_resources WHERE topic_id=?", (topic_id,)).fetchall()]
+        for rid in rids:
+            cur.execute("INSERT OR IGNORE INTO topic_resource_progress (student_id,enrollment_id,resource_id,completed,completed_at) VALUES (?,?,?,1,CURRENT_TIMESTAMP)", (student_id, eid, rid))
+            cur.execute("UPDATE topic_resource_progress SET completed=1, completed_at=CURRENT_TIMESTAMP WHERE student_id=? AND enrollment_id=? AND resource_id=?", (student_id, eid, rid))
+        conn.commit(); conn.close()
+
     def _attempt(self, student_id, quiz_id, qrows, wrong_indexes=()):
+        conn = db.get_connection()
+        row = conn.execute("SELECT topic_id FROM topic_quizzes WHERE id=?", (quiz_id,)).fetchone()
+        conn.close()
+        if row:
+            self._ensure_resources_completed(student_id, row[0])
         return db.submit_topic_quiz_attempt(
             student_id, quiz_id, self._answers(qrows, wrong_indexes))
 

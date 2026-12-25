@@ -34,25 +34,15 @@ def _long(prompt, marks=10):
 
 
 def _seventy(prefix="Q"):
-    qs = [_mcq(f"{prefix} mcq {i}") for i in range(5)]
-    qs += [_short(f"{prefix} short {i}") for i in range(6)]
-    qs += [_long(f"{prefix} long {i}") for i in range(3)]
-    return qs
+    return [_mcq(f"{prefix} mcq {i}") for i in range(35)]
 
 
 def _gemini_json(prefix="G"):
-    """Valid Gemini-style payload: 5x2 + 6x5 + 3x10 = 70."""
-    qs = []
-    for i in range(5):
-        qs.append({"qtype": "mcq", "chapter": "M1", "prompt": f"{prefix}mcq{i}?",
-                   "options": ["a", "b", "c", "d"], "answer_key": "A", "marks": 2})
-    for i in range(6):
-        qs.append({"qtype": "short", "chapter": "M1", "prompt": f"{prefix}s{i}?",
-                   "model_answer": "ans", "marking_guide": "g", "marks": 5})
-    for i in range(3):
-        qs.append({"qtype": "long", "chapter": "M1", "prompt": f"{prefix}l{i}?",
-                   "model_answer": "ans", "marking_guide": "g", "marks": 10})
-    return json.dumps(qs)
+    """Valid Gemini-style payload: 35x2 = 70."""
+    return json.dumps([{
+        "qtype": "mcq", "chapter": "M1", "prompt": f"{prefix}mcq{i}?",
+        "options": ["a", "b", "c", "d"], "answer_key": "A", "marks": 2,
+    } for i in range(35)])
 
 
 class LegacySyllabusFallbackTests(unittest.TestCase):
@@ -80,6 +70,7 @@ class LegacySyllabusFallbackTests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -152,7 +143,7 @@ class LegacySyllabusFallbackTests(unittest.TestCase):
                     fallback_syllabus=eg.syllabus_fallback_text(course))
                 self.assertIsNone(err, f"course {cid}: {err}")
                 self.assertEqual(sum(q["marks"] for q in qs), 70)
-                self.assertEqual(len(qs), 14)
+                self.assertEqual(len(qs), 35)
         # prompt actually contained module titles
         self.assertTrue(any("Module:" in p for p in captured))
 
@@ -169,9 +160,13 @@ class LegacySyllabusFallbackTests(unittest.TestCase):
         db.create_course_topic(self.t1, chapter, "TopicX")
         outline = db.get_course_outline(cid, teacher_id=self.t1)
         self.assertTrue(outline)
+        structured_payload = json.loads(_gemini_json())
+        for question in structured_payload:
+            question["chapter"] = "ChX"
+            question["topic"] = "TopicX"
         with patch.object(eg, "get_config_value", return_value="k"), \
                 patch.object(eg, "call_gemini",
-                             return_value=(_gemini_json(), None)) as mock:
+                             return_value=(json.dumps(structured_payload), None)) as mock:
             qs, err = eg.generate_exam_questions(
                 "SkillX", outline, "Mixed",
                 fallback_syllabus="SHOULD NOT BE USED")
@@ -206,6 +201,7 @@ class TeacherExamNavTests(unittest.TestCase):
         for n in self._demo:
             setattr(db, n, "")
         db.create_tables()
+        db.migrate_add_resource_completion_schema()
         conn = db.get_connection()
         self.t1 = conn.execute(
             "INSERT INTO teachers (name,email,password) "
@@ -262,15 +258,20 @@ class TeacherExamNavTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[1].joinpath("app.py").read_text(
             encoding="utf-8")
         auth_idx = src.index("auth_pages = [")
-        platform_idx = src.index("platform_pages = [")
-        page = 'st.Page("views/teacher_exams.py"'
-        # must appear in BOTH lists; first occurrence must be inside
-        # auth_pages (before platform_pages definition)
-        first = src.index(page)
-        self.assertLess(first, platform_idx,
-                        "teacher_exams missing from auth_pages")
-        self.assertGreater(src.index(page, platform_idx), platform_idx,
-                           "teacher_exams missing from platform_pages")
+        student_idx = src.index("student_pages = [")
+        teacher_idx = src.index("teacher_pages = [")
+        parent_idx = src.index("parent_pages = [")
+        # Public/auth navigation exposes the Final Examinations entry through
+        # final_exams_public_page, and the teacher workspace exposes Final Exam
+        # Management. The student workspace must not contain the teacher page.
+        auth_block = src[auth_idx:student_idx]
+        self.assertIn("final_exams_public_page", auth_block,
+                      "Final Examinations missing from auth_pages")
+        teacher_block = src[teacher_idx:parent_idx]
+        self.assertIn('"views/teacher_exams.py"', teacher_block,
+                      "teacher_exams missing from teacher_pages")
+        with self.assertRaises(ValueError):
+            src.index('"views/teacher_exams.py"', student_idx, teacher_idx)
 
 
 if __name__ == "__main__":

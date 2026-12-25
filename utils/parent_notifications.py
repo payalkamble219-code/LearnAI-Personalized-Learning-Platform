@@ -11,6 +11,15 @@ def send_to_linked_parents(
 ) -> dict[str, int | bool]:
     """Send only to guardian addresses linked to the specified student record."""
     recipients = db.get_parent_emails_for_student(student_id)
+    return send_to_parent_addresses(recipients, sender, **message)
+
+
+def send_to_parent_addresses(
+    recipients: list[str],
+    sender: Callable[..., tuple[bool, str]],
+    **message: Any,
+) -> dict[str, int | bool]:
+    """Deliver to a resolved recipient snapshot without re-reading the database."""
     if not recipients:
         return {"linked": False, "sent": 0, "failed": 0}
 

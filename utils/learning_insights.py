@@ -12,9 +12,11 @@ import database.data as db
 from utils.ai_provider import call_gemini
 from utils.config import get_config_value
 
-# Evidence thresholds (safeguard: never flag weakness on a single miss)
+# Evidence thresholds (safeguard: never flag weakness on a single miss).
+# Accuracy threshold aligns with the 8/10 (80%) topic-mastery passing rule:
+# a score below 80% is a failing result and eligible for remedial support.
 MIN_MISSES_FOR_WEAK = 2
-WEAK_ACCURACY_THRESHOLD = 70.0
+WEAK_ACCURACY_THRESHOLD = 80.0
 
 # Maps diagnostic assessment track names to course catalog keywords.
 # Matching is done against enrolled courses' category + title (lowercased).
@@ -275,8 +277,9 @@ def detect_course_quiz_weakness(student_id, use_gemini=True):
     Deterministic and evidence-based: a topic is a confirmed gap only when
     the student missed at least MIN_MISSES_FOR_WEAK questions on it AND
     scored below WEAK_ACCURACY_THRESHOLD accuracy across all recorded
-    attempts. Single misses go to a watchlist. Optional Gemini text only
-    phrases the aggregated facts; it never changes the findings.
+    attempts (aligned with the 8/10 passing rule: <80%). Single misses go
+    to a watchlist. Optional Gemini text only phrases the aggregated facts;
+    it never changes the findings.
     """
     attempts = db.get_student_topic_quiz_answer_details(student_id)
     # Exclude attempts whose stored answers could not be parsed — counting

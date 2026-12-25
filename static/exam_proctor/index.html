@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 10px;
+         background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;
+         color: #0f172a; font-size: 13px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+  .ok { background: #dcfce7; color: #166534; }
+  .warn { background: #fef9c3; color: #854d0e; }
+  .muted { color: #64748b; }
+</style>
+</head>
+<body>
+<div class="row">
+  <strong>🛡️ Exam session monitoring</strong>
+  <span id="media" class="badge warn">media: checking…</span>
+  <span id="tabs" class="badge ok">tab switches: 0</span>
+  <span id="blurs" class="badge ok">focus losses: 0</span>
+</div>
+<div class="muted" style="margin-top:6px">
+  Camera/microphone permission is requested for exam integrity. No video or
+audio is recorded or stored — only session signals (permission result, tab
+  switches, window focus) are logged for teacher review.
+</div>
+<script>
+(function () {
+  var events = [];
+  var MAX_EVENTS = 500;
+  var args = {};
+  try { args = window.parent !== window ? {} : {}; } catch (e) {}
+
+  function ts() { return new Date().toISOString(); }
+
+  function postMsg(msg) {
+    try {
+      window.parent.postMessage(
+        Object.assign({ isStreamlitMessage: true }, msg), "*");
+    } catch (e) {}
+  }
+
+  function send() {
+    var payload = JSON.stringify({ events: events });
+    try {
+      if (window.streamlit && window.streamlit.setComponentValue) {
+        window.streamlit.setComponentValue(payload);
+        return;
+      }
+    } catch (e) {}
+    postMsg({ type: "streamlit:setComponentValue", value: payload });
+  }
+
+  function sendHeight() {
+    try {
+      var h = Math.ceil(document.body.getBoundingClientRect().height) + 8;
+      if (window.streamlit && window.streamlit.setFrameHeight) {
+        window.streamlit.setFrameHeight(h);
+      } else {
+        postMsg({ type: "streamlit:setFrameHeight", height: h });
+      }
+    } catch (e) {}
+  }
+
+  function log(type, detail) {
+    if (events.length < MAX_EVENTS) {
+      events.push({ type: type, detail: detail || "", ts: ts() });
+    }
+    send();
+    updateBadges();
+  }
+
+  function warn(message) {
+    try {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+        var utterance = new SpeechSynthesisUtterance(message);
+        utterance.rate = 1.0;
+        utterance.volume = 1.0;
+        window.speechSynthesis.speak(utterance);
+      }
+    } catch (e) {}
+  }
+
+  function count(type) {
+    return events.filter(function (e) { return e.type === type; }).length;
+  }
+
+  function updateBadges() {
+    var mediaEl = document.getElementById("media");
+    var granted = events.some(function (e) { return e.type === "media_granted"; });
+    var denied = events.some(function (e) { return e.type === "media_denied" || e.type === "media_error"; });
+    if (granted) { mediaEl.textContent = "media: granted"; mediaEl.className = "badge ok"; }
+    else if (denied) { mediaEl.textContent = "media: not granted"; mediaEl.className = "badge warn"; }
+    var switches = count("tab_hidden") + count("tab_visible");
+    document.getElementById("tabs").textContent = "tab switches: " + switches;
+    document.getElementById("tabs").className = switches > 0 ? "badge warn" : "badge ok";
+    var blurs = count("window_blur") + count("window_focus");
+    document.getElementById("blurs").textContent = "focus losses: " + blurs;
+    document.getElementById("blurs").className = blurs > 2 ? "badge warn" : "badge ok";
+  }
+
+  // Component protocol handshake: Streamlit 1.61 ignores messages without
+  // isStreamlitMessage and drops setComponentValue until componentReady.
+  postMsg({ type: "streamlit:componentReady", apiVersion: 1 });
+
+  // Session start
+  log("session_start", "exam monitoring component loaded");
+
+  // Camera/microphone permission (explicit browser consent; never stored)
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+    navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+      .then(function (stream) {
+        log("media_granted", "camera+mic permission granted");
+        // Keep the stream alive for the session so permission state is genuine;
+        // tracks stop automatically when this component unmounts.
+      })
+      .catch(function (err) {
+        var name = (err && err.name) || "unknown";
+        log(name === "NotAllowedError" ? "media_denied" : "media_error", name);
+      });
+  } else {
+    log("media_error", "mediaDevices API unavailable (insecure context or unsupported browser)");
+  }
+
+  // Tab visibility
+  document.addEventListener("visibilitychange", function () {
+    var hidden = document.hidden;
+    log(hidden ? "tab_hidden" : "tab_visible", "");
+    if (hidden) {
+      warn("Please return to the examination window. Suspicious activity is being recorded for teacher review.");
+    }
+  });
+
+  // Window focus/blur
+  window.addEventListener("blur", function () {
+    log("window_blur", "");
+    warn("Please keep this examination window active.");
+  });
+  window.addEventListener("focus", function () { log("window_focus", ""); });
+
+  // Network state is recorded separately from cheating evidence.
+  window.addEventListener("offline", function () {
+    log("network_offline", "internet disconnection; answers remain in autosave state");
+    warn("Internet disconnected. Continue working and reconnect when possible.");
+  });
+  window.addEventListener("online", function () {
+    log("network_online", "internet reconnection");
+  });
+
+  // Attempt to flush final events when leaving
+  window.addEventListener("pagehide", function () { log("page_exit", ""); });
+  window.addEventListener("beforeunload", function () { log("page_exit", ""); });
+
+  // Periodic heartbeat keeps the teacher-visible log fresh
+  setInterval(function () { log("heartbeat", ""); }, 30000);
+
+  updateBadges();
+  sendHeight();
+})();
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@ import streamlit as st
 import database.data as db
 from utils.config import get_config_value
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
+from utils.session_roles import clear_other_role_sessions
 
 
 st.set_page_config(
@@ -25,6 +26,8 @@ st.markdown("""
 if db.is_admin_session_valid(st.session_state.get("admin_session")):
     st.success("An administrator session is already active.")
     if st.button("Sign out of Admin Portal", type="primary"):
+        st.session_state["_auth_bridge_clear"] = True
+        st.session_state.pop("auth_token", None)
         db.logout_admin(st.session_state)
         st.rerun()
 else:
@@ -77,8 +80,12 @@ else:
             else:
                 st.session_state.pop("admin_login_failures", None)
                 st.session_state.pop("admin_login_locked_until", None)
+                clear_other_role_sessions(st.session_state, "admin")
                 st.session_state["admin_session"] = admin_session
                 st.session_state["admin_last_activity"] = admin_session["issued_at"]
+                from utils.session_token import issue_portal_token
+                st.session_state["auth_token"] = issue_portal_token(
+                    "admin", sess=admin_session)
                 st.success("Administrator sign-in successful.")
                 st.rerun()
 
