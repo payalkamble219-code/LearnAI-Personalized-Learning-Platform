@@ -18,7 +18,7 @@ _CODE_TRACKS = {
     "generative ai",
     "data analytics",
 }
-_TRANSIENT_HTTP_STATUS_CODES = {500, 502, 503, 504}
+_TRANSIENT_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 _CHAPTER_REPAIR_ATTEMPTS = 2
 _COURSE_BATCH_SIZE = 2
 _COURSE_BATCH_WORKERS = 4
@@ -372,6 +372,7 @@ def _repair_chapter(
     if not isinstance(chapter, dict) or not isinstance(chapter.get("topics"), list):
         repair_prompt = f"""Generate only the missing or invalid Chapter {chapter_number}. Return a JSON object with exactly one top-level key, "chapter", containing that chapter.
 It must include 3 to 5 topics, at least 5 valid four-option MCQs, at least 3 practical exercises, detailed teaching notes, code examples and expected outputs.
+Each topic object must use EXACTLY these keys: "title", "notes" (SUBSTANTIAL teaching notes of at least 300 words covering concept, syntax, semantics, common mistakes, with at least two fenced code blocks each followed by expected output, and literally containing an "Example" section, an "Expected output"/"Expected result" line, and a "Real-world"/"practical application" sentence), "examples" (one complete practical program: full runnable source code in a fenced block, exact expected output, and a paragraph explaining how it works), "quiz_questions" (array of EXACTLY 10 objects with "prompt", "options" as exactly 4 objects having keys "id" ("A"-"D") and "text", "correct_answer" ("A"-"D"), "explanation", and "marks" 1), "quiz_passing_pct" (integer 80), "quiz_time_limit_minutes" (integer 15), and "exercises" (array of objects with "title", "task", "difficulty", "expected_output", optional "hint"). Put quiz questions and exercises inside each topic, never at chapter level; never use a "content" key.
 Course context:
 {context}
 Validation errors:
@@ -461,6 +462,7 @@ Return only valid JSON."""
         ]
         repair_prompt = f"""Repair only the listed topics in Chapter {chapter_number}. Do not regenerate the chapter or course.
 Return a JSON object with a "topic_repairs" array. Each entry must contain the same zero-based topic_index and a complete corrected "topic" object.
+Every corrected topic must use EXACTLY these keys: "title", "notes" (SUBSTANTIAL teaching notes of at least 300 words covering concept, syntax, semantics, common mistakes, with at least two fenced code blocks each followed by expected output, and literally containing an "Example" section, an "Expected output"/"Expected result" line, and a "Real-world"/"practical application" sentence), "examples" (one complete practical program: full runnable source code in a fenced block, exact expected output, and a paragraph explaining how it works), "quiz_questions" (array of EXACTLY 10 objects with "prompt", "options" as exactly 4 objects having keys "id" ("A"-"D") and "text", "correct_answer" ("A"-"D"), "explanation", and "marks" 1), "quiz_passing_pct" (integer 80), "quiz_time_limit_minutes" (integer 15), and "exercises" (array of objects with "title", "task", "difficulty", "expected_output", optional "hint"). Never use a "content" key and never place quiz questions or exercises at chapter level.
 Every corrected topic needs detailed explanation notes, an example, expected output, a real-world use, at least one valid exercise, and valid MCQs as needed. Programming code examples must be fenced and include expected output.
 The entire chapter must end with at least 5 valid four-option MCQs and 3 practical exercises.
 Course context:
@@ -564,13 +566,19 @@ def generate_course_outline(
             "AI Course Creator is unavailable because LEARNAI_GEMINI_API_KEY is not configured."
         )
     read_timeout = _read_integer_setting(
-        "LEARNAI_GEMINI_READ_TIMEOUT", 25, 10, 60
+        "LEARNAI_GEMINI_READ_TIMEOUT", 25, 10, 300
     )
     max_retries = _read_integer_setting(
         "LEARNAI_GEMINI_MAX_RETRIES", 1, 0, 2
     )
     backoff_seconds = _read_float_setting(
         "LEARNAI_GEMINI_BACKOFF_SECONDS", 0.5, 0.0, 10.0
+    )
+    batch_size = _read_integer_setting(
+        "LEARNAI_GEMINI_BATCH_SIZE", _COURSE_BATCH_SIZE, 1, 4
+    )
+    batch_workers = _read_integer_setting(
+        "LEARNAI_GEMINI_BATCH_WORKERS", _COURSE_BATCH_WORKERS, 1, 4
     )
     context = (
         f"Course type: {course_type}\n"
@@ -636,8 +644,8 @@ Return JSON in this shape:
                 "chapters": [None] * len(planned_chapters),
             }
             batch_ranges = [
-                (start, min(start + _COURSE_BATCH_SIZE, len(planned_chapters)))
-                for start in range(0, len(planned_chapters), _COURSE_BATCH_SIZE)
+                (start, min(start + batch_size, len(planned_chapters)))
+                for start in range(0, len(planned_chapters), batch_size)
             ]
             total_steps = len(batch_ranges) + len(planned_chapters)
             report_progress("Course plan ready; generating chapter batches", 0, total_steps)
@@ -655,6 +663,14 @@ Course context:
 Planned chapters:
 {json.dumps(selected_chapters, ensure_ascii=False)}
 Include final_project: {str(include_project).lower()}
+Each topic object inside a chapter must use EXACTLY these keys and no others are required:
+- "title": string
+- "notes": string of SUBSTANTIAL teaching notes — at least 300 words covering the concept, syntax rules, semantics, common mistakes, and at least two fenced code blocks (```) each followed by its expected output. The notes text must literally include an "Example" section, an "Expected output" or "Expected result" line, and a "Real-world" or "practical application" sentence.
+- "examples": string containing one complete practical program for the topic: the full runnable source code in a fenced block, the exact expected output, and a paragraph explaining how the program works.
+- "quiz_questions": array of EXACTLY 10 objects, each with "prompt" (string), "options" (array of exactly 4 objects having keys "id" with values "A" through "D" and "text"), "correct_answer" (one of "A"-"D"), "explanation" (string), and "marks" (integer 1). The 10 questions must carry exactly 10 marks total.
+- "exercises": array of objects, each with "title", "task", "difficulty" ("Easy", "Medium", or "Hard"), "expected_output", and optional "hint".
+- "quiz_passing_pct": integer 80 and "quiz_time_limit_minutes": integer 15.
+Put quiz questions and exercises INSIDE each topic object. Do NOT place "mcqs" or "exercises" arrays at the chapter level, and do NOT use a "content" key for notes — use "notes".
 Return only valid JSON."""
                 return _request_model_json(
                     selected_model,
@@ -696,7 +712,7 @@ Return only valid JSON."""
                 )
 
             with ThreadPoolExecutor(
-                max_workers=min(_COURSE_BATCH_WORKERS, len(batch_ranges))
+                max_workers=min(batch_workers, len(batch_ranges))
             ) as executor:
                 futures = {}
                 for start, stop in batch_ranges:

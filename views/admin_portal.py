@@ -1253,6 +1253,59 @@ if section == "Submissions & Certificates":
         else:
             st.info("No certificates have been issued.")
 
+    st.divider()
+    st.subheader("Certificate approvals — Admin-managed courses")
+    st.caption(
+        "Students with a teacher-approved PASS Final Exam result who are "
+        "eligible for a certificate. Admin approval is a separate stage "
+        "from teacher result approval and is recorded under the admin "
+        "account, not a teacher."
+    )
+    try:
+        cert_candidates = db.get_admin_certificate_approval_candidates(admin_session)
+    except (PermissionError, RuntimeError, sqlite3.Error) as error:
+        st.error(f"Unable to load certificate approval candidates: {error}")
+        cert_candidates = []
+    pending = [c for c in cert_candidates if not c["admin_approved"]]
+    if pending:
+        st.dataframe(
+            [{
+                "Student": c["student_name"],
+                "Email": c["student_email"],
+                "Course": c["course_title"],
+                "Exam score": f"{c['total_awarded']}/{c['total_max']}",
+                "Percentage": c["percentage"],
+            } for c in pending],
+            use_container_width=True,
+            hide_index=True,
+        )
+        labels = [
+            f"{c['student_name']} — {c['course_title']} "
+            f"({c['student_id']}/{c['course_id']})"
+            for c in pending
+        ]
+        choice = st.selectbox(
+            "Approve certificate for", labels, key="admin_cert_candidate")
+        cert_note = st.text_input(
+            "Approval note (optional)", key="admin_cert_note")
+        if st.button("Approve certificate", key="admin_cert_approve"):
+            selected = pending[labels.index(choice)]
+            try:
+                outcome = db.approve_certificate_as_admin(
+                    admin_session, selected["student_id"],
+                    selected["course_id"], cert_note)
+            except (PermissionError, RuntimeError, ValueError, sqlite3.Error) as error:
+                st.error(f"Certificate approval failed: {error}")
+            else:
+                if outcome.get("already_issued"):
+                    st.info("A certificate was already issued for this student and course.")
+                else:
+                    st.success(
+                        f"Certificate approved and issued: {outcome['certificate_code']}")
+                st.rerun()
+    else:
+        st.info("No students are awaiting certificate approval.")
+
 if section == "Final Examinations":
     st.subheader("Final Examination overview")
     st.caption(

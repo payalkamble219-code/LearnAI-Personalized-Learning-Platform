@@ -511,8 +511,14 @@ class TestSmtpSafetyGuard(unittest.TestCase):
         import utils.email_otp as email_otp
         self.assertFalse(isinstance(
             smtplib.SMTP, unittest.mock.NonCallableMock))
-        sent, status = email_otp.send_parent_event_email(
-            "parent@x.com", "Student", "Title", "Message")
+        # Force configured SMTP creds so the result does not depend on
+        # ambient .env/environment state or test execution order.
+        with patch("utils.email_otp.get_config_value", side_effect=lambda k: {
+            "SMTP_EMAIL": "sender@example.test",
+            "SMTP_APP_PASSWORD": "mocked-secret",
+        }.get(k, "")):
+            sent, status = email_otp.send_parent_event_email(
+                "parent@x.com", "Student", "Title", "Message")
         self.assertFalse(sent)
         self.assertIn("disabled while automated tests", status)
 

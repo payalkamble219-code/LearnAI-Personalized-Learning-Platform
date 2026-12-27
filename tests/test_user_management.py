@@ -127,10 +127,26 @@ class TestUserManagementDeletion(unittest.TestCase):
         self.assertEqual(_counts(self.conn,
             "SELECT COUNT(*) FROM teachers WHERE id=?", (tid,)), 1)
 
+    # audit-reference columns that must block teacher deletion
+    _AUDIT_NOT_EXISTS = """
+              AND NOT EXISTS (SELECT 1 FROM exam_submissions es WHERE es.approved_by = t.id)
+              AND NOT EXISTS (SELECT 1 FROM exam_retake_authorizations ra WHERE ra.authorized_by = t.id)
+              AND NOT EXISTS (SELECT 1 FROM certificate_approvals ca WHERE ca.approved_by_teacher_id = t.id)
+    """
+
     def test_teacher_delete_with_reassignment(self):
-        tid = self.conn.execute(
-            "SELECT teacher_id FROM courses WHERE teacher_id IS NOT NULL LIMIT 1"
-        ).fetchone()[0]
+        # teacher that owns content but has NO historical audit references
+        tid = self.conn.execute(f"""
+            SELECT t.id FROM teachers t
+            WHERE (EXISTS (SELECT 1 FROM courses c WHERE c.teacher_id = t.id)
+                OR EXISTS (SELECT 1 FROM assignments a WHERE a.teacher_id = t.id)
+                OR EXISTS (SELECT 1 FROM question_papers q WHERE q.teacher_id = t.id)
+                OR EXISTS (SELECT 1 FROM exam_papers ep WHERE ep.teacher_id = t.id))
+            {self._AUDIT_NOT_EXISTS}
+            LIMIT 1""").fetchone()
+        if not tid:
+            self.skipTest("no reassignable teacher without audit history")
+        tid = tid[0]
         new_tid = self.conn.execute(
             "SELECT id FROM teachers WHERE id != ? LIMIT 1", (tid,)).fetchone()[0]
         before_courses = _counts(self.conn,
@@ -149,12 +165,14 @@ class TestUserManagementDeletion(unittest.TestCase):
             "SELECT COUNT(*) FROM submissions"), 0)
 
     def test_teacher_delete_clean_account(self):
-        # teacher with no owned content
-        row = self.conn.execute("""
+        # teacher with no owned content and no audit references
+        row = self.conn.execute(f"""
             SELECT t.id FROM teachers t
             WHERE NOT EXISTS (SELECT 1 FROM courses c WHERE c.teacher_id=t.id)
               AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.teacher_id=t.id)
               AND NOT EXISTS (SELECT 1 FROM question_papers q WHERE q.teacher_id=t.id)
+              AND NOT EXISTS (SELECT 1 FROM exam_papers ep WHERE ep.teacher_id=t.id)
+              {self._AUDIT_NOT_EXISTS}
             LIMIT 1""").fetchone()
         if not row:
             self.skipTest("no clean teacher in fixture")
@@ -162,6 +180,30 @@ class TestUserManagementDeletion(unittest.TestCase):
         db.delete_admin_teacher(self._admin(), tid)
         self.assertEqual(_counts(self.conn,
             "SELECT COUNT(*) FROM teachers WHERE id=?", (tid,)), 0)
+
+    def test_teacher_delete_blocked_by_audit_history(self):
+        # teacher 5 approved a real exam submission in the live fixture;
+        # deletion must be blocked even WITH reassignment, and the audit
+        # rows must remain untouched.
+        tid = self.conn.execute(
+            "SELECT approved_by FROM exam_submissions "
+            "WHERE approved_by IS NOT NULL LIMIT 1").fetchone()
+        if not tid:
+            self.skipTest("no audit-referenced teacher in fixture")
+        tid = tid[0]
+        audit_before = _counts(self.conn,
+            "SELECT COUNT(*) FROM exam_submissions WHERE approved_by=?", (tid,))
+        new_tid = self.conn.execute(
+            "SELECT id FROM teachers WHERE id != ? LIMIT 1", (tid,)).fetchone()[0]
+        with self.assertRaises(PermissionError):
+            db.delete_admin_teacher(self._admin(), tid,
+                                    reassign_to_teacher_id=new_tid)
+        # teacher and audit history preserved
+        self.assertEqual(_counts(self.conn,
+            "SELECT COUNT(*) FROM teachers WHERE id=?", (tid,)), 1)
+        self.assertEqual(_counts(self.conn,
+            "SELECT COUNT(*) FROM exam_submissions WHERE approved_by=?", (tid,)),
+            audit_before)
 
     # ---------- parents ----------
 

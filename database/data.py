@@ -1411,6 +1411,12 @@ def create_tables():
         )
     """)
 
+    # NOTE: admin_certificate_approvals is intentionally NOT created here.
+    # It is an explicit, additive migration (see
+    # create_admin_certificate_approvals_schema() and
+    # database/migrations/20261226_admin_certificate_approvals.sql) so
+    # application startup never changes the live database schema.
+
     # 14. Student Notifications table (additive — no existing tables altered)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS notifications (
@@ -10220,6 +10226,9 @@ def get_certificate_approval_status(student_id: int, course_id: int) -> dict:
         """, (course_id, student_id))
         exam = cursor.fetchone()
         approval = _certificate_approval_row(cursor, student_id, course_id)
+        admin_approval = _admin_certificate_approval_row(
+            cursor, student_id, course_id)
+        effective = approval or admin_approval
         cursor.execute("SELECT certificate_code FROM certificates WHERE student_id = ? AND course_id = ?", (student_id, course_id))
         cert = cursor.fetchone()
         return {
@@ -10229,11 +10238,12 @@ def get_certificate_approval_status(student_id: int, course_id: int) -> dict:
             "exam_total_awarded": exam[3] if exam else None,
             "exam_total_max": exam[4] if exam else None,
             "exam_percentage": exam[5] if exam else None,
-            "certificate_approved": approval is not None,
-            "certificate_approved_for_submission": int(approval[1]) if approval else None,
-            "certificate_approval_note": approval[3] if approval else None,
-            "certificate_approved_at": approval[4] if approval else None,
+            "certificate_approved": effective is not None,
+            "certificate_approved_for_submission": int(effective[1]) if effective else None,
+            "certificate_approval_note": effective[3] if effective else None,
+            "certificate_approved_at": effective[4] if effective else None,
             "certificate_approved_by_teacher_id": approval[2] if approval else None,
+            "certificate_approved_by_admin": admin_approval[2] if admin_approval else None,
             "certificate_code": cert[0] if cert else None,
         }
     finally:
@@ -10344,6 +10354,247 @@ def approve_certificate_for_course(teacher_id: int, student_id: int, course_id: 
     return {"already_issued": False, "certificate_code": cert_code, "approved_exam_submission_id": exam[0]}
 
 
+def admin_certificate_approvals_available() -> bool:
+    """Return True only when the admin_certificate_approvals migration exists."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='admin_certificate_approvals'"
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def create_admin_certificate_approvals_schema() -> None:
+    """Explicit additive migration for admin certificate approvals.
+
+    Call only on a disposable database or after the live-database approval
+    gate (database/migrations/20261226_admin_certificate_approvals.sql).
+    This is deliberately separate from create_tables() so application
+    startup never changes the live database schema.
+    """
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_certificate_approvals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id INTEGER NOT NULL,
+                course_id INTEGER NOT NULL,
+                exam_submission_id INTEGER NOT NULL,
+                admin_email TEXT NOT NULL,
+                approval_note TEXT NOT NULL DEFAULT '',
+                approved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(student_id, course_id),
+                FOREIGN KEY (student_id) REFERENCES students(id),
+                FOREIGN KEY (course_id) REFERENCES courses(id),
+                FOREIGN KEY (exam_submission_id) REFERENCES exam_submissions(id)
+            )
+        """)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _require_admin_certificate_approvals() -> None:
+    if not admin_certificate_approvals_available():
+        raise RuntimeError(
+            "admin_certificate_approvals migration has not been applied. "
+            "Run create_admin_certificate_approvals_schema() only after approval."
+        )
+
+
+def _admin_certificate_approval_row(cursor, student_id: int, course_id: int):
+    try:
+        return cursor.execute("""
+            SELECT id, exam_submission_id, admin_email, approval_note, approved_at
+            FROM admin_certificate_approvals
+            WHERE student_id = ? AND course_id = ?
+        """, (student_id, course_id)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
+def get_admin_certificate_approval_candidates(admin_session: dict) -> list[dict]:
+    """Students with a teacher-approved PASS Final Exam result, an active
+    course, and no issued certificate yet — eligible for admin certificate
+    approval on Admin-managed courses."""
+    _require_admin_session(admin_session)
+    create_tables()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        rows = cursor.execute("""
+            SELECT es.student_id, s.name, s.email, ep.course_id, c.title,
+                   es.id, es.total_awarded, es.total_max, es.percentage,
+                   es.approved_at
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            JOIN courses c ON c.id = ep.course_id
+                AND c.is_active = 1 AND c.teacher_id IS NULL
+            JOIN students s ON s.id = es.student_id
+            WHERE es.status = 'approved' AND es.result = 'PASS'
+              AND NOT EXISTS (
+                  SELECT 1 FROM certificates cert
+                  WHERE cert.student_id = es.student_id
+                    AND cert.course_id = ep.course_id
+              )
+            ORDER BY es.student_id, ep.course_id, es.id DESC
+        """).fetchall()
+        # keep only the latest approved PASS per student+course
+        seen = set()
+        out = []
+        for r in rows:
+            key = (r[0], r[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "student_id": r[0], "student_name": r[1], "student_email": r[2],
+                "course_id": r[3], "course_title": r[4],
+                "exam_submission_id": r[5], "total_awarded": r[6],
+                "total_max": r[7], "percentage": r[8],
+                "exam_approved_at": r[9],
+                "admin_approved": _admin_certificate_approval_row(
+                    cursor, r[0], r[3]) is not None,
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def approve_certificate_as_admin(
+    admin_session: dict, student_id: int, course_id: int,
+    approval_note: str = "",
+) -> dict:
+    """Admin certificate approval for Admin-managed courses.
+
+    Applies the SAME eligibility gates as the teacher workflow (active
+    Admin-managed course, latest exam submission teacher-approved PASS,
+    no existing certificate) but records the approver in
+    admin_certificate_approvals with the admin's email — never a fake
+    teacher id. Result approval and certificate approval remain separate
+    stages. Courses with an assigned teacher must use the teacher
+    workflow; admin approval is refused for them.
+    """
+    _require_admin_session(admin_session)
+    _require_admin_certificate_approvals()
+    admin_email = str(admin_session.get("email") or "admin").strip()
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, title FROM courses "
+            "WHERE id = ? AND is_active = 1 AND teacher_id IS NULL",
+            (course_id,))
+        course = cursor.fetchone()
+        if not course:
+            conn.rollback()
+            raise PermissionError(
+                "Admin certificate approval requires an active "
+                "Admin-managed course (no assigned teacher).")
+        cursor.execute("SELECT name FROM students WHERE id = ?", (student_id,))
+        student = cursor.fetchone()
+        if not student:
+            conn.rollback()
+            raise PermissionError("The student does not exist.")
+
+        cursor.execute(
+            "SELECT certificate_code FROM certificates "
+            "WHERE student_id = ? AND course_id = ?", (student_id, course_id))
+        existing_cert = cursor.fetchone()
+        if existing_cert:
+            conn.rollback()
+            return {"already_issued": True, "certificate_code": existing_cert[0]}
+
+        cursor.execute("""
+            SELECT es.id, es.result
+            FROM exam_submissions es
+            JOIN exam_papers ep ON ep.id = es.paper_id
+            WHERE ep.course_id = ? AND es.student_id = ? AND es.status = 'approved'
+            ORDER BY es.id DESC LIMIT 1
+        """, (course_id, student_id))
+        exam = cursor.fetchone()
+        if not exam or exam[1] != "PASS":
+            conn.rollback()
+            raise PermissionError(
+                "Certificate approval requires a teacher-approved PASS exam result.")
+
+        note = str(approval_note or "").strip()
+        approval = _admin_certificate_approval_row(cursor, student_id, course_id)
+        if not approval:
+            cursor.execute("""
+                INSERT INTO admin_certificate_approvals
+                    (student_id, course_id, exam_submission_id, admin_email, approval_note)
+                VALUES (?, ?, ?, ?, ?)
+            """, (student_id, course_id, exam[0], admin_email, note))
+        elif int(approval[1]) != int(exam[0]):
+            cursor.execute("""
+                UPDATE admin_certificate_approvals
+                SET exam_submission_id = ?, admin_email = ?, approval_note = ?,
+                    approved_at = CURRENT_TIMESTAMP
+                WHERE student_id = ? AND course_id = ?
+            """, (exam[0], admin_email, note, student_id, course_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    cert_code = issue_course_certificate(student_id, course_id)
+    if not cert_code:
+        raise PermissionError(
+            "Certificate was not issued. Ensure course completion and "
+            "approved PASS exam requirements are met.")
+
+    create_tables()
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        msg = (f"Your certificate for {course[1]} was approved by the "
+               f"administrator and is ready to view/download. "
+               f"Certificate code: {cert_code}.")
+        if note:
+            msg += f" Note: {note[:300]}"
+        _insert_notification(cursor, student_id, "certificate_approved",
+                             "Certificate approved", msg)
+        _fanout_parent_notifications(
+            cursor, student_id, "certificate_approved",
+            f"{student[0]}'s certificate approved: {course[1]}", msg)
+        _insert_admin_notification(
+            cursor, "certificate_approved",
+            f"Certificate approved (admin): {course[1]}",
+            f"Admin {admin_email} approved certificate for {student[0]} "
+            f"in {course[1]} ({cert_code}).",
+            actor_type="admin", actor_name=admin_email,
+            related_student_id=student_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    try:
+        from utils.notification_dispatch import notify_parents_post_commit
+        notify_parents_post_commit(
+            student_id, "certificate_approved",
+            f"{student[0]}'s certificate approved: {course[1]}", msg)
+    except Exception:
+        pass
+    return {"already_issued": False, "certificate_code": cert_code,
+            "approved_exam_submission_id": exam[0],
+            "approved_by_admin": admin_email}
+
+
 def issue_course_certificate(student_id: int, course_id: int, grade_honors: str = "High Honors Distinction (100% Mastery)"):
     """Issue certificate only after completion + approved PASS + separate teacher certificate approval."""
     import random
@@ -10427,7 +10678,12 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
             return None
 
         approval = _certificate_approval_row(cursor, student_id, course_id)
-        if not approval or int(approval[1]) != int(exam_result[0]):
+        admin_approval = _admin_certificate_approval_row(
+            cursor, student_id, course_id)
+        approval_submission = (
+            approval[1] if approval
+            else admin_approval[1] if admin_approval else None)
+        if approval_submission is None or int(approval_submission) != int(exam_result[0]):
             conn.rollback()
             return None
 
@@ -15154,6 +15410,25 @@ def _teacher_link_counts(cursor, teacher_id: int) -> dict:
     assignments_owned = count("assignments")
     papers_owned = count("question_papers")
     exam_papers_owned = count("exam_papers")
+    # Historical audit references: these columns record WHO approved or
+    # authorized a past academic action. They must never be reassigned or
+    # deleted, so any row blocks teacher deletion outright.
+    audit_exam_approvals = cursor.execute(
+        "SELECT COUNT(*) FROM exam_submissions WHERE approved_by = ?",
+        (teacher_id,),
+    ).fetchone()[0]
+    audit_retake_authorizations = cursor.execute(
+        "SELECT COUNT(*) FROM exam_retake_authorizations WHERE authorized_by = ?",
+        (teacher_id,),
+    ).fetchone()[0]
+    audit_certificate_approvals = cursor.execute(
+        "SELECT COUNT(*) FROM certificate_approvals WHERE approved_by_teacher_id = ?",
+        (teacher_id,),
+    ).fetchone()[0]
+    audit_total = (
+        audit_exam_approvals + audit_retake_authorizations
+        + audit_certificate_approvals
+    )
     return {
         "Assigned courses": courses_owned,
         "Course permissions": cursor.execute(
@@ -15169,7 +15444,11 @@ def _teacher_link_counts(cursor, teacher_id: int) -> dict:
         "Final Exam papers created": exam_papers_owned,
         "Auto-evaluation records": count("auto_evaluations"),
         "Teacher notifications": count("teacher_notifications"),
+        "Exam results approved (audit)": audit_exam_approvals,
+        "Retake authorizations issued (audit)": audit_retake_authorizations,
+        "Certificate approvals issued (audit)": audit_certificate_approvals,
         "_blocking": courses_owned + assignments_owned + papers_owned + exam_papers_owned,
+        "_audit_blocking": audit_total,
     }
 
 
@@ -15318,6 +15597,13 @@ def delete_admin_teacher(
             raise LookupError("Teacher account not found.")
 
         counts = _teacher_link_counts(cursor, teacher_id)
+        if counts["_audit_blocking"]:
+            raise PermissionError(
+                "Teacher has historical audit records (approved exam "
+                "results, retake authorizations or certificate approvals). "
+                "These records must be preserved, so the teacher account "
+                "cannot be deleted."
+            )
         blocking = counts["_blocking"]
         if blocking:
             if reassign_to_teacher_id is None:
