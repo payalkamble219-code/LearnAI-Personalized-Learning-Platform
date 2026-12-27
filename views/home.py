@@ -25,7 +25,7 @@ MUTED = "#475569"
 # ============================================================
 # SECTION 1 — HERO
 # ============================================================
-PHOTO_PATH = "assets/images/payal_home.png"
+PHOTO_PATH = "assets/images/payal_home.jpeg"
 photo_exists = os.path.exists(PHOTO_PATH)
 
 

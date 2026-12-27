@@ -72,6 +72,8 @@ secrets*.json
 /*.png.jpeg
 /assets/images/payal_home.png
 /assets/images/payal_home.png.jpeg
+# Approved public profile photo (JPEG, ~92KB) — tracked intentionally
+!/assets/images/payal_home.jpeg
 /views/*.bak*
 
 # Generated LearnAI report documents and local report generators
