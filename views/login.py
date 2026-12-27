@@ -26,6 +26,7 @@ DEMO_STUDENT_PASSWORD = get_config_value("LEARNAI_DEMO_STUDENT_PASSWORD")
 apply_custom_theme()
 render_sidebar_header()
 
+st.markdown('<div id="auth-layout-marker"></div>', unsafe_allow_html=True)
 col_l, col_center, col_r = st.columns([1, 1.8, 1])
 
 with col_center:

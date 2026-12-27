@@ -192,6 +192,7 @@ student_email = selected_student.get("email", "")
 
 
 # Guardian Top Bar & Sign Out
+st.markdown('<div id="topbar-marker"></div>', unsafe_allow_html=True)
 col_top1, col_top2, col_top3 = st.columns([3, 0.6, 1])
 with col_top1:
     st.markdown(f"""

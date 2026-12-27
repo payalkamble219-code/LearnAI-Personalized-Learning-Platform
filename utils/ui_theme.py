@@ -378,6 +378,115 @@ def apply_custom_theme():
        9. MOBILE RESPONSIVENESS (<= 640px only — desktop untouched)
        ========================================================= */
     @media (max-width: 640px) {
+        /* Tighter page gutters so content uses the full phone width. */
+        .block-container {
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+        }
+
+        /* Overflow safety: code blocks scroll internally, images shrink,
+           and long unbroken strings wrap instead of pushing the page wide. */
+        pre, [data-testid="stCodeBlock"] pre {
+            overflow-x: auto !important;
+            max-width: 100% !important;
+        }
+        img, video {
+            max-width: 100% !important;
+            height: auto !important;
+        }
+        [data-testid="stMarkdownContainer"] {
+            overflow-wrap: break-word;
+        }
+        [data-testid="stDataFrame"],
+        [data-testid="stTable"] {
+            max-width: 100% !important;
+        }
+
+        /* Any column row with 4+ columns (KPI/metric strips) wraps into
+           a readable ~2-per-row grid instead of squeezing. */
+        [data-testid="stHorizontalBlock"]:has(> div:nth-child(4)) {
+            flex-wrap: wrap !important;
+            row-gap: 10px !important;
+        }
+        [data-testid="stHorizontalBlock"]:has(> div:nth-child(4)) > div {
+            flex: 1 1 45% !important;
+            min-width: 0 !important;
+        }
+
+        /* STACK markers: column rows that must become single-column.
+           Marker divs are emitted immediately before st.columns() in
+           views/*.py (same adjacency pattern as the exam palette). */
+        [data-testid="stMarkdownContainer"]:has(#auth-layout-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#topbar-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#form-trio-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#topic-tutor-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#resource-row-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#teacher-qp-form-marker)
+            + [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            row-gap: 10px !important;
+        }
+        [data-testid="stMarkdownContainer"]:has(#auth-layout-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#topbar-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#form-trio-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#topic-tutor-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#resource-row-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#teacher-qp-form-marker)
+            + [data-testid="stHorizontalBlock"] > div {
+            flex: 1 1 100% !important;
+            min-width: 0 !important;
+        }
+
+        /* WRAP markers: 3-column interactive rows -> ~2-per-row grid. */
+        [data-testid="stMarkdownContainer"]:has(#quicklaunch-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#remedial-level-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#teacher-names-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#teacher-fac-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#exam-nav-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#teacher-exam-status-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#admin-actions-marker)
+            + [data-testid="stHorizontalBlock"],
+        [data-testid="stMarkdownContainer"]:has(#teacher-metrics3-marker)
+            + [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            row-gap: 8px !important;
+        }
+        [data-testid="stMarkdownContainer"]:has(#quicklaunch-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#remedial-level-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#teacher-names-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#teacher-fac-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#exam-nav-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#teacher-exam-status-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#admin-actions-marker)
+            + [data-testid="stHorizontalBlock"] > div,
+        [data-testid="stMarkdownContainer"]:has(#teacher-metrics3-marker)
+            + [data-testid="stHorizontalBlock"] > div {
+            flex: 1 1 45% !important;
+            min-width: 0 !important;
+        }
+
         /* Card-based column layouts (e.g. dashboard tracks + insights)
            stack into a single column instead of squeezing side-by-side. */
         [data-testid="stHorizontalBlock"]:has(.learnai-card) {

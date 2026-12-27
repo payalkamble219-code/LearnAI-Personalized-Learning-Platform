@@ -8,6 +8,7 @@ render_sidebar_header()
 # kept only as a safe landing spot for stale links: it never displays OTPs and
 # always forwards the user to the real verification flow.
 
+st.markdown('<div id="auth-layout-marker"></div>', unsafe_allow_html=True)
 col_l, col_center, col_r = st.columns([1, 1.8, 1])
 
 with col_center:

@@ -682,6 +682,7 @@ with tab_active:
                                 st.session_state[_marked_key] = _marked
                                 st.rerun()
                         with _mcol2:
+                            st.markdown('<div id="exam-nav-marker"></div>', unsafe_allow_html=True)
                             _b1, _b2, _b3 = st.columns([1, 1, 2])
                             with _b1:
                                 if st.button("⬅️ Previous",
@@ -868,6 +869,7 @@ with tab_active:
                                     student_id, active_course["id"]
                                 )
                                 for resource in resources:
+                                    st.markdown('<div id="resource-row-marker"></div>', unsafe_allow_html=True)
                                     res_col1, res_col2 = st.columns([4, 1])
                                     with res_col1:
                                         cat_label = (
@@ -960,6 +962,7 @@ with tab_active:
                                         f"resource(s) to unlock the topic quiz."
                                     )
 
+                            st.markdown('<div id="topic-tutor-marker"></div>', unsafe_allow_html=True)
                             topic_col, tutor_col = st.columns(2)
                             with topic_col:
                                 if quiz and not topic_status == "quiz_pending":

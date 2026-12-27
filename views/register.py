@@ -42,6 +42,7 @@ if st.session_state.pop("clear_registration_fields", False):
     for key in REGISTRATION_WIDGET_KEYS:
         st.session_state.pop(key, None)
 
+st.markdown('<div id="auth-layout-marker"></div>', unsafe_allow_html=True)
 col_l, col_center, col_r = st.columns([1, 2, 1])
 
 with col_center:
@@ -95,6 +96,7 @@ with col_center:
         academic_year = None
         semester_or_year = None
         if learner_category != "external_learner":
+            st.markdown('<div id="form-trio-marker"></div>', unsafe_allow_html=True)
             select_program, select_session, select_semester = st.columns(3)
             with select_program:
                 program_code = st.selectbox(

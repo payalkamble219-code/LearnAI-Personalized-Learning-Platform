@@ -537,6 +537,7 @@ if section == "Manage All Courses":
                 st.success("Course updated.")
                 st.rerun()
 
+        st.markdown('<div id="admin-actions-marker"></div>', unsafe_allow_html=True)
         action_col1, action_col2, action_col3 = st.columns(3)
         with action_col1:
             if selected_course["publication_status"] == "published":

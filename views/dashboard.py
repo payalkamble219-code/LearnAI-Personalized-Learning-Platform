@@ -360,6 +360,7 @@ with col_right:
 
     # Quick Launch Tools
     st.markdown("<h3 style='color: #0f172a; font-weight: 800;'>⚡ Quick Launch</h3>", unsafe_allow_html=True)
+    st.markdown('<div id="quicklaunch-marker"></div>', unsafe_allow_html=True)
     q_col1, q_col2, q_col3 = st.columns(3)
     with q_col1:
         if st.button("🤖 AI Tutor", use_container_width=True):

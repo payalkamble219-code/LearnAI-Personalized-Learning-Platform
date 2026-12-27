@@ -292,6 +292,7 @@ else:
 
             # Status control
             st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
+            st.markdown('<div id="teacher-exam-status-marker"></div>', unsafe_allow_html=True)
             sc1, sc2, sc3 = st.columns(3)
             with sc1:
                 if paper["status"] == "draft":

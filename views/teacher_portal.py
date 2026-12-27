@@ -82,6 +82,7 @@ st.markdown("""
 # TEACHER AUTHENTICATION GATE
 # -------------------------------------------------------------
 if not st.session_state.get("teacher_logged_in"):
+    st.markdown('<div id="auth-layout-marker"></div>', unsafe_allow_html=True)
     col_l1, col_l2, col_l3 = st.columns([1, 2.2, 1])
     with col_l2:
         st.markdown("""
@@ -202,6 +203,7 @@ if tn_jump_assignment_id or tn_jump_paper_sub_id:
     )
 
 # Top Header Bar & Sign Out
+st.markdown('<div id="topbar-marker"></div>', unsafe_allow_html=True)
 col_h1, col_h2, col_h3 = st.columns([3, 1, 1])
 with col_h1:
     st.markdown(f"""
@@ -417,6 +419,7 @@ with tab_roster:
     if not faculty_summary["students"]:
         st.info("No enrolled students in your managed courses yet.")
     else:
+        st.markdown('<div id="teacher-fac-marker"></div>', unsafe_allow_html=True)
         fac_cols = st.columns(min(4, max(1, len(faculty_summary["faculty_counts"]))))
         for idx, fc in enumerate(faculty_summary["faculty_counts"]):
             with fac_cols[idx % len(fac_cols)]:
@@ -463,6 +466,7 @@ with tab_roster:
         "no emails or private records. Course management permissions are unchanged."
     )
     overview = db.get_teacher_institution_student_overview(teacher_id)
+    st.markdown('<div id="teacher-metrics3-marker"></div>', unsafe_allow_html=True)
     m_total, m_fac, m_subj = st.columns(3)
     m_total.metric("Total Registered Students", overview["total_students"])
     m_fac.metric("Faculties Represented", len(overview["faculty_counts"]))
@@ -511,6 +515,7 @@ with tab_roster:
         count, members = _faculty_count(sel_name)
         st.markdown(f"**{sel_name} — {count} student{'s' if count != 1 else ''}**")
         if members:
+            st.markdown('<div id="teacher-names-marker"></div>', unsafe_allow_html=True)
             name_cols = st.columns(3)
             for idx, s in enumerate(members):
                 name_cols[idx % 3].markdown(f"🎓 {s['name']}")
@@ -1775,6 +1780,7 @@ with tab_ai_tools:
                 placeholder="e.g. Control Flow, Transformers, Normalization",
                 key="qp_topic",
             )
+            st.markdown('<div id="teacher-qp-form-marker"></div>', unsafe_allow_html=True)
             col_d1, col_d2, col_d3 = st.columns(3)
             with col_d1:
                 difficulty = st.selectbox("Difficulty", list(question_paper_gen.DIFFICULTIES), key="qp_diff")

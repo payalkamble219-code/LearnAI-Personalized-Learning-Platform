@@ -594,6 +594,7 @@ def render_remedial_page():
                     language, "why_revision", evidence=evidence_txt
                 ))
 
+            st.markdown('<div id="remedial-level-marker"></div>', unsafe_allow_html=True)
             cols = st.columns(3)
             for idx, spec_level in enumerate((1, 2, 3), start=1):
                 done = (

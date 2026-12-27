@@ -118,6 +118,7 @@ with col_p1:
             current_program = academic_profile.get("program_code") if academic_profile else None
             program_options = [""] + program_codes
             program_index = program_options.index(current_program) if current_program in program_options else 0
+            st.markdown('<div id="form-trio-marker"></div>', unsafe_allow_html=True)
             col_program, col_session, col_semester = st.columns(3)
             with col_program:
                 program_code = st.selectbox(

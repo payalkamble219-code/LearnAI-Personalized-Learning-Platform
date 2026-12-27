@@ -60,7 +60,7 @@ hero_right = f"""
 @media (max-width: 640px) {{
     .hero-photo-wrap {{ width:150px !important; height:150px !important; }}
     .hero-text {{ min-width: 0 !important; }}
-    .hero-container {{ padding: 30px 20px !important; }}
+    .hero-container {{ padding: 24px 18px !important; }}
 }}
 </style>
 """
