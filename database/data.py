@@ -145,7 +145,77 @@ def _iter_enrollment_progress(cursor, course_ids=None):
         )
 
 
+def _db_backend() -> str:
+    """Return the configured database backend: 'sqlite' (default) or 'postgres'."""
+    backend = get_config_value("LEARNAI_DB_BACKEND", "sqlite").strip().lower()
+    return backend if backend in ("sqlite", "postgres") else "sqlite"
+
+
+def _table_column_names(cursor, table_name: str) -> list:
+    """Return column names for table_name on the active backend.
+
+    SQLite uses PRAGMA table_info; PostgreSQL uses information_schema.
+    """
+    if _db_backend() == "postgres":
+        cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ? "
+            "ORDER BY ordinal_position",
+            (table_name,),
+        )
+        return [row[0] for row in cursor.fetchall()]
+    cursor.execute(f"PRAGMA table_info({table_name})")
+    return [row[1] for row in cursor.fetchall()]
+
+
+def _table_exists(cursor, table_name: str) -> bool:
+    """Backend-aware table existence check (sqlite_master / information_schema)."""
+    if _db_backend() == "postgres":
+        row = cursor.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_name = ? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+    row = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_schema_sql(cursor, table_name: str):
+    """Return schema text for substring checks ('completed' status probe).
+
+    SQLite returns the CREATE TABLE sql; PostgreSQL concatenates CHECK
+    constraint definitions (which contain the same literal values).
+    """
+    if _db_backend() == "postgres":
+        row = cursor.execute(
+            "SELECT string_agg(pg_get_constraintdef(oid), ' ') "
+            "FROM pg_constraint WHERE conrelid = "
+            "(SELECT oid FROM pg_class WHERE relname = ? "
+            "AND relnamespace = 'public'::regnamespace) "
+            "AND contype = 'c'",
+            (table_name,),
+        ).fetchone()
+        return row[0] if row else None
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def get_connection():
+    if _db_backend() == "postgres":
+        # PostgreSQL path (Phase 4): placeholder translation, RETURNING-id
+        # lastrowid emulation, INSERT OR IGNORE/COLLATE/BEGIN translation,
+        # information_schema helpers and psycopg->sqlite3 error mapping.
+        # Schema must be applied via database/migrations/pg_schema.sql.
+        from database.pg import get_pooled_wrapped_pg_connection
+
+        return get_pooled_wrapped_pg_connection()
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -294,8 +364,7 @@ def _apply_academic_schema_migrations(cursor):
         ON teacher_course_permissions(course_id, teacher_id)
     """)
 
-    cursor.execute("PRAGMA table_info(courses)")
-    course_columns = {column[1] for column in cursor.fetchall()}
+    course_columns = set(_table_column_names(cursor, "courses"))
     course_migrations = [
         (
             "course_type",
@@ -553,8 +622,7 @@ def _apply_academic_schema_migrations(cursor):
         )
     """)
 
-    cursor.execute("PRAGMA table_info(assignments)")
-    assignment_columns = {column[1] for column in cursor.fetchall()}
+    assignment_columns = set(_table_column_names(cursor, "assignments"))
     if "topic_id" not in assignment_columns:
         cursor.execute(
             "ALTER TABLE assignments ADD COLUMN topic_id INTEGER "
@@ -617,8 +685,7 @@ def _apply_academic_schema_migrations(cursor):
             )
     """)
 
-    cursor.execute("PRAGMA table_info(submissions)")
-    submission_columns = {column[1] for column in cursor.fetchall()}
+    submission_columns = set(_table_column_names(cursor, "submissions"))
     if "submission_status" not in submission_columns:
         if "status" in submission_columns:
             cursor.execute(
@@ -638,8 +705,7 @@ def _apply_academic_schema_migrations(cursor):
                 f"ALTER TABLE submissions ADD COLUMN {column_name} {definition}"
             )
 
-    cursor.execute("PRAGMA table_info(teachers)")
-    teacher_columns = {column[1] for column in cursor.fetchall()}
+    teacher_columns = set(_table_column_names(cursor, "teachers"))
     for column_name, definition in (
         ("profession", "TEXT NOT NULL DEFAULT ''"),
         ("specialization", "TEXT NOT NULL DEFAULT ''"),
@@ -874,8 +940,7 @@ def _apply_academic_schema_migrations(cursor):
         WHERE consumed_submission_id IS NULL
     """)
 
-    cursor.execute("PRAGMA table_info(exam_papers)")
-    _paper_cols = {column[1] for column in cursor.fetchall()}
+    _paper_cols = set(_table_column_names(cursor, "exam_papers"))
     if "duration_minutes" not in _paper_cols:
         cursor.execute(
             "ALTER TABLE exam_papers ADD COLUMN duration_minutes "
@@ -936,8 +1001,7 @@ def _apply_academic_schema_migrations(cursor):
             FOREIGN KEY (submission_id) REFERENCES exam_submissions(id)
         )
     """)
-    cursor.execute("PRAGMA table_info(exam_proctoring_events)")
-    _proc_cols = {column[1] for column in cursor.fetchall()}
+    _proc_cols = set(_table_column_names(cursor, "exam_proctoring_events"))
     if "submission_id" not in _proc_cols:
         cursor.execute(
             "ALTER TABLE exam_proctoring_events "
@@ -1007,8 +1071,7 @@ def _migrate_exam_submissions_attempts(conn: sqlite3.Connection) -> None:
     foreign_key_check verifies integrity before commit.
     """
     cursor = conn.cursor()
-    cursor.execute("PRAGMA table_info(exam_submissions)")
-    columns = {row[1] for row in cursor.fetchall()}
+    columns = set(_table_column_names(cursor, "exam_submissions"))
     if not columns or "attempt_no" in columns:
         return
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -1100,8 +1163,38 @@ def migrate_academic_schema(conn: sqlite3.Connection) -> None:
         raise
 
 
+_PG_SCHEMA_READY = False
+
+
+def _ensure_pg_schema() -> None:
+    """Verify the PostgreSQL schema exists (applied via pg_schema.sql).
+
+    Runs once per process. Raises a clear error pointing at the migration
+    file when the database has not been initialized.
+    """
+    global _PG_SCHEMA_READY
+    if _PG_SCHEMA_READY:
+        return
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        if not _table_exists(cursor, "students"):
+            raise RuntimeError(
+                "PostgreSQL schema is not initialized. Apply "
+                "database/migrations/pg_schema.sql to DATABASE_URL first."
+            )
+        _PG_SCHEMA_READY = True
+    finally:
+        conn.close()
+
+
 def create_tables():
     """Run schema migrations every call; demo seeding runs once per DB path."""
+    if _db_backend() == "postgres":
+        # PostgreSQL schema is managed by database/migrations/pg_schema.sql;
+        # SQLite DDL and demo seeding do not apply.
+        _ensure_pg_schema()
+        return
     db_key = os.path.abspath(DB_PATH)
     should_seed = db_key not in _SCHEMA_READY_PATHS
     conn = get_connection()
@@ -1124,8 +1217,7 @@ def create_tables():
     """)
 
     # Migrate columns if students table existed without new columns
-    cursor.execute("PRAGMA table_info(students)")
-    columns = [col[1] for col in cursor.fetchall()]
+    columns = _table_column_names(cursor, "students")
 
     new_cols = [
         ("goal", "TEXT DEFAULT 'Master Artificial Intelligence'"),
@@ -1168,8 +1260,7 @@ def create_tables():
             FOREIGN KEY (course_id) REFERENCES courses(id)
         )
     """)
-    cursor.execute("PRAGMA table_info(lesson_resources)")
-    lesson_resource_columns = {column[1] for column in cursor.fetchall()}
+    lesson_resource_columns = set(_table_column_names(cursor, "lesson_resources"))
     if "learning_objectives" not in lesson_resource_columns:
         cursor.execute(
             "ALTER TABLE lesson_resources ADD COLUMN learning_objectives TEXT NOT NULL DEFAULT ''"
@@ -1211,8 +1302,7 @@ def create_tables():
         )
     """)
 
-    cursor.execute("PRAGMA table_info(assessments)")
-    assessment_columns = {column[1] for column in cursor.fetchall()}
+    assessment_columns = set(_table_column_names(cursor, "assessments"))
     assessment_migrations = [
         ("level", "INTEGER NOT NULL DEFAULT 0"),
         ("question_ids", "TEXT NOT NULL DEFAULT '[]'"),
@@ -1435,7 +1525,7 @@ def create_tables():
         )
     """)
     # Additive column for grading dedupe (older DBs lack it)
-    _notif_cols = [r[1] for r in cursor.execute("PRAGMA table_info(notifications)")]
+    _notif_cols = _table_column_names(cursor, "notifications")
     if "related_submission_id" not in _notif_cols:
         cursor.execute(
             "ALTER TABLE notifications ADD COLUMN related_submission_id INTEGER")
@@ -2444,7 +2534,7 @@ def get_admin_students(admin_session: dict) -> list[dict]:
             FROM students s
             LEFT JOIN student_academic_profiles p ON p.student_id = s.id
             LEFT JOIN enrollments e ON e.student_id = s.id
-            GROUP BY s.id
+            GROUP BY s.id, p.student_id
             ORDER BY s.name COLLATE NOCASE, s.id
         """).fetchall()
         progress_by_student = {}
@@ -2577,7 +2667,7 @@ def get_admin_assignments(admin_session: dict) -> list[dict]:
             LEFT JOIN teachers t ON t.id = a.teacher_id
             LEFT JOIN courses c ON c.id = a.course_id
             LEFT JOIN submissions s ON s.assignment_id = a.id
-            GROUP BY a.id
+            GROUP BY a.id, t.id, c.id
             ORDER BY a.created_at DESC, a.id DESC
         """).fetchall()
         return [{
@@ -4280,7 +4370,7 @@ def get_courses_for_student(student_id: int):
             OR (c.course_type IN ('legacy', 'skill') AND ? = 1)
             OR (
                 c.course_type = 'academic'
-                AND ? IS NOT NULL
+                AND CAST(? AS TEXT) IS NOT NULL
                 AND c.program_code = ?
                 AND c.program_code NOT IN ('BSc', 'BA')
             )
@@ -5420,13 +5510,16 @@ def migrate_add_resource_completion_schema() -> dict:
     """Idempotent migration: adds category column to topic_resources and
     creates topic_resource_progress table. Safe to run multiple times.
     Does NOT run at app startup — must be called explicitly.
+    SQLite-only: on postgres the canonical schema comes from pg_schema.sql.
     """
+    if _db_backend() != "sqlite":
+        return {"actions": ["skipped — postgres schema is managed by pg_schema.sql"]}
     actions = []
     conn = get_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        columns = [row[1] for row in cursor.execute("PRAGMA table_info(topic_resources)").fetchall()]
+        columns = _table_column_names(cursor, "topic_resources")
         if "category" not in columns:
             cursor.execute("ALTER TABLE topic_resources ADD COLUMN category TEXT")
             actions.append("added category column to topic_resources")
@@ -5477,7 +5570,10 @@ def migrate_remedial_plan_completed_status() -> dict:
     off during rebuild, foreign_key_check before commit). Plans that
     already have a passed retest attempt are promoted to 'completed'.
     Idempotent. Does NOT run at app startup — must be called explicitly.
+    SQLite-only: on postgres the canonical schema comes from pg_schema.sql.
     """
+    if _db_backend() != "sqlite":
+        return {"actions": ["skipped — postgres schema is managed by pg_schema.sql"]}
     actions = []
     conn = get_connection()
     try:
@@ -6585,7 +6681,7 @@ def get_teacher_course_progress(teacher_id: int, course_id: int | None = None):
                 LEFT JOIN assignments a
                   ON a.course_id = e.course_id
                 WHERE e.course_id = ?
-                GROUP BY s.id, e.course_id
+                GROUP BY s.id, e.course_id, e.completed_modules, e.last_accessed
                 ORDER BY s.name COLLATE NOCASE
             """, (selected_course_id,))
             for row in cursor.fetchall():
@@ -7475,11 +7571,8 @@ _REMEDIAL_GEN_COOLDOWN_SECONDS = 30 * 60  # retry Gemini lesson gen after 30 min
 def _remedial_plan_supports_completed_status(cursor) -> bool:
     """True when remedial_plans.status CHECK allows 'completed'
     (i.e. migrate_remedial_plan_completed_status has been applied)."""
-    row = cursor.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' "
-        "AND name='remedial_plans'"
-    ).fetchone()
-    return bool(row and row[0] and "'completed'" in row[0])
+    sql_text = _table_schema_sql(cursor, "remedial_plans")
+    return bool(sql_text and "'completed'" in sql_text)
 
 
 def _remedial_plan_has_passed_attempt(cursor, student_id, plan_id) -> bool:
@@ -7554,9 +7647,7 @@ def set_student_preferred_language(student_id: int, language: str) -> str:
     lang = _normalize_remedial_language(language)
     conn = get_connection()
     try:
-        has_table = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='student_learning_preferences'"
-        ).fetchone()
+        has_table = _table_exists(conn.cursor(), "student_learning_preferences")
         if not has_table:
             return lang
         conn.execute("""
@@ -7639,9 +7730,11 @@ def _lesson_gen_on_cooldown(cursor, plan_id, level, cycle):
 def _record_lesson_gen_failure(conn, plan_id, level, cycle):
     """Start/extend the generation cooldown after a failed attempt."""
     conn.execute("""
-        INSERT OR REPLACE INTO remedial_gen_cooldowns
+        INSERT INTO remedial_gen_cooldowns
             (plan_id, level, cycle, failed_at)
         VALUES (?, ?, ?, ?)
+        ON CONFLICT(plan_id, level, cycle) DO UPDATE SET
+            failed_at = excluded.failed_at
     """, (plan_id, level, cycle, time.time()))
     conn.commit()
 
@@ -10358,11 +10451,7 @@ def admin_certificate_approvals_available() -> bool:
     """Return True only when the admin_certificate_approvals migration exists."""
     conn = get_connection()
     try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='admin_certificate_approvals'"
-        ).fetchone()
-        return row is not None
+        return _table_exists(conn.cursor(), "admin_certificate_approvals")
     finally:
         conn.close()
 
@@ -10968,7 +11057,7 @@ def get_question_papers(teacher_id: int):
         JOIN courses c ON c.id = p.course_id
         LEFT JOIN paper_questions q ON q.paper_id = p.id
         WHERE p.teacher_id = ?
-        GROUP BY p.id
+        GROUP BY p.id, c.id
         ORDER BY p.id DESC
     """, (teacher_id,))
     rows = cursor.fetchall()
@@ -11394,7 +11483,7 @@ def get_exam_papers_for_teacher(teacher_id: int):
             FROM exam_papers p
             JOIN courses c ON c.id = p.course_id
             LEFT JOIN exam_questions q ON q.paper_id = p.id
-            GROUP BY p.id
+            GROUP BY p.id, c.id
             ORDER BY p.id DESC
         """)
     else:
@@ -11411,7 +11500,7 @@ def get_exam_papers_for_teacher(teacher_id: int):
                    WHERE permission.teacher_id = ?
                      AND permission.course_id = p.course_id
                )
-            GROUP BY p.id
+            GROUP BY p.id, c.id
             ORDER BY p.id DESC
         """, (teacher_id, teacher_id))
     rows = cursor.fetchall()
@@ -13215,8 +13304,10 @@ def _record_exam_gen_failure(course_id: int, kind: str = "paper"):
     conn = get_connection()
     try:
         conn.execute("""
-            INSERT OR REPLACE INTO exam_gen_cooldowns
+            INSERT INTO exam_gen_cooldowns
                 (course_id, kind, failed_at) VALUES (?, ?, ?)
+            ON CONFLICT(course_id, kind) DO UPDATE SET
+                failed_at = excluded.failed_at
         """, (course_id, kind, time.time()))
         conn.commit()
     finally:
@@ -15674,10 +15765,7 @@ def email_queue_available() -> bool:
     """Return True only when the approved email_queue migration exists."""
     conn = get_connection()
     try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_queue'"
-        ).fetchone()
-        return row is not None
+        return _table_exists(conn.cursor(), "email_queue")
     finally:
         conn.close()
 
@@ -15791,9 +15879,9 @@ def claim_due_email_messages(limit: int = 10, now: float | None = None) -> list[
             cursor.execute("""
                 UPDATE email_queue
                 SET status = 'sending', attempts = attempts + 1,
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = ?
                 WHERE id = ? AND status = 'queued'
-            """, (row[0],))
+            """, (_utc_str(_utc_now()), row[0],))
             if cursor.rowcount:
                 claimed.append({
                     "id": row[0], "event_id": row[1], "recipient": row[2],
@@ -15818,10 +15906,11 @@ def complete_email_message(queue_id: int, status: str, detail: str = "") -> None
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("""
             UPDATE email_queue
-            SET status = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP,
-                sent_at = CASE WHEN ? = 'sent' THEN CURRENT_TIMESTAMP ELSE sent_at END
+            SET status = ?, last_error = ?, updated_at = ?,
+                sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END
             WHERE id = ?
-        """, (status, str(detail or "")[:1000], status, int(queue_id)))
+        """, (status, str(detail or "")[:1000], _utc_str(_utc_now()),
+              status, _utc_str(_utc_now()), int(queue_id)))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -15849,16 +15938,17 @@ def retry_email_message(queue_id: int, error: str, max_attempts: int) -> None:
         if attempts >= cap:
             cursor.execute("""
                 UPDATE email_queue
-                SET status = 'failed', last_error = ?, updated_at = CURRENT_TIMESTAMP
+                SET status = 'failed', last_error = ?, updated_at = ?
                 WHERE id = ?
-            """, (str(error or "")[:1000], int(queue_id)))
+            """, (str(error or "")[:1000], _utc_str(_utc_now()), int(queue_id)))
         else:
             cursor.execute("""
                 UPDATE email_queue
                 SET status = 'queued', next_attempt_at = ?, last_error = ?,
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = ?
                 WHERE id = ?
-            """, (time.time() + delay, str(error or "")[:1000], int(queue_id)))
+            """, (time.time() + delay, str(error or "")[:1000],
+                  _utc_str(_utc_now()), int(queue_id)))
         conn.commit()
     except Exception:
         conn.rollback()
