@@ -22,7 +22,19 @@ if maintenance_mode():
     # access below (auth bridge, session checks) is skipped entirely.
     try:
         _schema_ready = db.maintenance_schema_present()
-    except Exception:
+    except Exception as _probe_error:
+        # Diagnostic only: surface the failure class + sanitized message to
+        # the server logs (Cloud "logs" view) so the Neon connectivity issue
+        # can be identified. Never log secrets: anything shaped like a
+        # scheme://user:pass@host DSN is redacted before printing.
+        import re as _re
+        import sys as _sys
+
+        _safe_msg = _re.sub(r"://\S+", "://***", str(_probe_error))[:200]
+        print(
+            f"[maintenance-probe] {type(_probe_error).__name__}: {_safe_msg}",
+            file=_sys.stderr,
+        )
         _schema_ready = False
     if not _schema_ready:
         st.title("LearnAI")
