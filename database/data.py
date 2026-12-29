@@ -216,7 +216,10 @@ def get_connection():
         from database.pg import get_pooled_wrapped_pg_connection
 
         return get_pooled_wrapped_pg_connection()
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    from database.maintenance import GuardedSQLiteConnection
+
+    conn = sqlite3.connect(DB_PATH, timeout=10.0,
+                           factory=GuardedSQLiteConnection)
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode=WAL;")
     return conn
@@ -1195,7 +1198,16 @@ def create_tables():
         # SQLite DDL and demo seeding do not apply.
         _ensure_pg_schema()
         return
+    from database.maintenance import MaintenanceModeError, maintenance_mode
+
     db_key = os.path.abspath(DB_PATH)
+    # In maintenance mode a fresh/uninitialized database cannot be brought
+    # up to schema (conditional ALTER TABLEs are blocked by the write
+    # guard). Fail fast before any DDL so no partial schema is left behind;
+    # already-migrated databases pass through harmlessly because their
+    # conditional ALTERs are skipped and CREATE ... IF NOT EXISTS are no-ops.
+    if maintenance_mode() and db_key not in _SCHEMA_READY_PATHS:
+        raise MaintenanceModeError()
     should_seed = db_key not in _SCHEMA_READY_PATHS
     conn = get_connection()
     cursor = conn.cursor()
@@ -10922,7 +10934,11 @@ def _ensure_cert_verify_attempts_table(conn) -> None:
 
     Uses only portable column types so the same DDL works on SQLite and
     PostgreSQL (the PG schema file is not required to contain this table).
+    Skips the CREATE when the table already exists so read-only
+    maintenance mode does not trip the write guard on every verify.
     """
+    if _table_exists(conn.cursor(), "cert_verify_attempts"):
+        return
     conn.execute("""
         CREATE TABLE IF NOT EXISTS cert_verify_attempts (
             client_key TEXT NOT NULL,

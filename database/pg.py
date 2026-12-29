@@ -23,6 +23,12 @@ import threading
 from datetime import date, datetime
 
 from utils.config import get_config_value
+from database.maintenance import (
+    MaintenanceModeError,
+    assert_sql_allowed,
+    is_mutating_sql,
+    maintenance_mode,
+)
 
 
 class PGNotConfigured(RuntimeError):
@@ -324,10 +330,22 @@ class WrappedPGCursor:
     - psycopg errors are re-raised as sqlite3 exceptions
     """
 
-    def __init__(self, cursor, raw_connection=None):
+    def __init__(self, cursor, raw_connection=None, owner=None):
         self._cursor = cursor
         self._raw_connection = raw_connection or getattr(cursor, "connection", None)
+        self._owner = owner
         self._lastrowid = None
+
+    def _mark_txn_write(self, sql):
+        """Record that this connection's open transaction executed a write.
+
+        Called only after a statement succeeds, so failed statements do not
+        mark the transaction. The flag is checked at commit() time against
+        the maintenance flag, closing the gap where maintenance mode is
+        enabled after a write started but before it commits.
+        """
+        if self._owner is not None and is_mutating_sql(sql):
+            self._owner._txn_writes = True
 
     # -- internal ---------------------------------------------------------
 
@@ -358,6 +376,7 @@ class WrappedPGCursor:
     # -- sqlite3-like API --------------------------------------------------
 
     def execute(self, sql, params=None):
+        assert_sql_allowed(sql)
         translated = translate_sql(sql)
         wants_id = self._maybe_append_returning(translated)
         if wants_id:
@@ -366,11 +385,14 @@ class WrappedPGCursor:
         if wants_id:
             rows = self._cursor.fetchall()
             self._lastrowid = _convert_value(rows[-1][0]) if rows else None
+        self._mark_txn_write(sql)
         return self
 
     def executemany(self, sql, params_seq):
+        assert_sql_allowed(sql)
         translated = translate_sql(sql)
         self._run_many(self._cursor.executemany, translated, params_seq)
+        self._mark_txn_write(sql)
         return self
 
     def _run_many(self, fn, sql, params_seq):
@@ -440,26 +462,45 @@ class WrappedPGConnection:
 
     def __init__(self, connection):
         self._conn = connection
+        # True while the open transaction has executed at least one write.
+        # Set by WrappedPGCursor after successful mutating statements;
+        # cleared on commit/rollback. Used by commit() to refuse persisting
+        # writes that started before maintenance mode was enabled.
+        self._txn_writes = False
 
     def execute(self, sql, params=None):
+        assert_sql_allowed(sql)
         try:
             cursor = self._conn.execute(translate_sql(sql), params)
         except Exception as error:  # noqa: BLE001 - mapped below
             if _is_psycopg_error(error):
                 _raise_mapped(error)
             raise
-        return WrappedPGCursor(cursor, self._conn)
+        if is_mutating_sql(sql):
+            self._txn_writes = True
+        return WrappedPGCursor(cursor, self._conn, owner=self)
 
     def cursor(self):
-        return WrappedPGCursor(self._conn.cursor(), self._conn)
+        return WrappedPGCursor(self._conn.cursor(), self._conn, owner=self)
 
     def executemany(self, sql, params_seq):
+        assert_sql_allowed(sql)
         return self.cursor().executemany(sql, params_seq)
 
     def commit(self):
-        return self._conn.commit()
+        if self._txn_writes and maintenance_mode():
+            # A write executed while maintenance was off is pending in this
+            # transaction and maintenance has since been enabled: roll back
+            # rather than persist it.
+            self._conn.rollback()
+            self._txn_writes = False
+            raise MaintenanceModeError()
+        result = self._conn.commit()
+        self._txn_writes = False
+        return result
 
     def rollback(self):
+        self._txn_writes = False
         return self._conn.rollback()
 
     def close(self):

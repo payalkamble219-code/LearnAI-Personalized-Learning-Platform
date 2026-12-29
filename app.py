@@ -9,6 +9,14 @@ from utils.session_token import validate_portal_token
 
 st.set_page_config(page_title="LearnAI – AI Learning Platform", page_icon="📚", layout="wide")
 
+from database.maintenance import maintenance_mode
+
+if maintenance_mode():
+    st.warning(
+        "🚧 **Maintenance mode is active.** You can browse courses and "
+        "learning content, but changes are temporarily disabled."
+    )
+
 if "logged_in" not in st.session_state:
     st.session_state["logged_in"] = False
 if "user" not in st.session_state:
