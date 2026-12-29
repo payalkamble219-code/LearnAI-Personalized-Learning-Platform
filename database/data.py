@@ -8989,23 +8989,6 @@ def reset_password_by_email(email: str, new_password: str) -> bool:
 # PARENT PORTAL HELPERS
 # -------------------------------------------------------------
 
-def get_all_students_for_parents():
-    """Fetches public profile summary of students for parent portal selection."""
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, name, email, goal, skill_level, streak_days, xp_points, avatar, created_at
-        FROM students ORDER BY id ASC
-    """)
-    rows = cursor.fetchall()
-    conn.close()
-    return [{
-        "id": r[0], "name": r[1], "email": r[2], "goal": r[3],
-        "skill_level": r[4], "streak_days": r[5], "xp_points": r[6],
-        "avatar": r[7], "created_at": r[8]
-    } for r in rows]
-
-
 def save_parent_note(student_id: int, parent_name: str, message: str) -> bool:
     """Saves an encouraging note from a parent to the student."""
     conn = get_connection()
@@ -10206,15 +10189,25 @@ def get_teacher_institution_student_overview(teacher_id: int):
 # GAMIFICATION & LEADERBOARD
 # -------------------------------------------------------------
 
-def get_platform_leaderboard(limit: int = 10):
-    """Fetches top students ranked by XP points, streak, and quiz accuracy."""
+def _leaderboard_pseudonym(student_id: int) -> str:
+    """Deterministic privacy-preserving display name for leaderboard rows."""
+    digest = hashlib.sha256(f"learnai-lb:{student_id}".encode()).hexdigest()[:8].upper()
+    return f"Learner-{digest}"
+
+
+def get_platform_leaderboard(limit: int = 10, viewer_id: int | None = None):
+    """Fetches top students ranked by XP points and streak.
+
+    Privacy: returns only gamification fields. Real names, emails, goals,
+    skill levels, quiz averages and internal student ids are never exposed.
+    ``viewer_id`` marks the caller's own row with ``is_me`` so the UI can
+    highlight it without learning other students' ids.
+    """
     create_tables()
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT s.id, s.name, s.email, s.avatar, s.goal, s.skill_level, s.streak_days, s.xp_points,
-               (SELECT COUNT(*) FROM student_badges WHERE student_id = s.id) as badge_count,
-               (SELECT AVG(percentage) FROM assessments WHERE student_id = s.id) as avg_quiz
+        SELECT s.id, s.avatar, s.streak_days, s.xp_points
         FROM students s
         ORDER BY s.xp_points DESC, s.streak_days DESC
         LIMIT ?
@@ -10226,7 +10219,7 @@ def get_platform_leaderboard(limit: int = 10):
     results = []
     for rank, r in enumerate(rows, 1):
         tier = "Novice Apprentice"
-        xp = r[7] or 0
+        xp = r[3] or 0
         if xp >= 1000:
             tier = "👑 LLM Grandmaster"
         elif xp >= 500:
@@ -10239,10 +10232,12 @@ def get_platform_leaderboard(limit: int = 10):
         results.append({
             "rank": rank,
             "rank_label": tier_ranks[rank - 1] if rank <= 3 else f"#{rank}",
-            "id": r[0], "name": r[1], "email": r[2], "avatar": r[3],
-            "goal": r[4], "skill_level": r[5], "streak_days": r[6], "xp_points": xp,
-            "badge_count": r[8] or 0, "avg_quiz": round(r[9] or 0.0, 1),
-            "tier": tier
+            "name": _leaderboard_pseudonym(r[0]),
+            "avatar": r[1] or "🎓",
+            "streak_days": r[2] or 0,
+            "xp_points": xp,
+            "tier": tier,
+            "is_me": viewer_id is not None and r[0] == viewer_id,
         })
     return results
 
@@ -10684,10 +10679,19 @@ def approve_certificate_as_admin(
             "approved_by_admin": admin_email}
 
 
+def _generate_certificate_code(course_slug: str) -> str:
+    """Cryptographically random certificate code.
+
+    Format stays ``LAI-2026-<COURSE_SLUG4>-<8 digits>`` for readability, but the
+    suffix uses ``secrets.randbelow`` (CSPRNG) over 100,000,000 values instead of
+    ``random.randint`` over 10,000 — ~10,000x larger per-course code space.
+    """
+    slug_code = (course_slug or "LEARN").replace("-", "")[:4].upper()
+    return f"LAI-2026-{slug_code}-{secrets.randbelow(100_000_000):08d}"
+
+
 def issue_course_certificate(student_id: int, course_id: int, grade_honors: str = "High Honors Distinction (100% Mastery)"):
     """Issue certificate only after completion + approved PASS + separate teacher certificate approval."""
-    import random
-    import hashlib
     create_tables()
     conn = get_connection()
     try:
@@ -10776,8 +10780,20 @@ def issue_course_certificate(student_id: int, course_id: int, grade_honors: str 
             conn.rollback()
             return None
 
-        slug_code = course[0].replace("-", "")[:4].upper()
-        cert_code = f"LAI-2026-{slug_code}-{random.randint(1000, 9999)}"
+        slug_code = course[0]
+        # CSPRNG code with collision retry: never reuse another certificate's code.
+        cert_code = None
+        for _ in range(10):
+            candidate = _generate_certificate_code(slug_code)
+            taken = cursor.execute(
+                "SELECT 1 FROM certificates WHERE certificate_code = ?",
+                (candidate,)).fetchone()
+            if not taken:
+                cert_code = candidate
+                break
+        if cert_code is None:
+            conn.rollback()
+            return None
         raw_sig = f"LearnAI:{student_id}:{course_id}:{cert_code}:Verified"
         verification_hash = hashlib.sha256(raw_sig.encode()).hexdigest()[:16].upper()
         issue_date = datetime.now().date().isoformat()
@@ -10884,40 +10900,87 @@ def get_student_certificates(student_id: int):
     return certs
 
 
+# -------------------------------------------------------------
+# CERTIFICATE VERIFICATION RATE LIMITING
+# -------------------------------------------------------------
+# Persistent, database-backed throttle for the public certificate
+# verification endpoint. Limits FAILED lookups per client key per hour.
+#
+# LIMITATION (documented, not hidden): the client key is derived from the
+# X-Forwarded-For header when available, else "anonymous". Streamlit Cloud
+# does not expose a trustworthy per-user identity, so a determined attacker
+# can rotate IPs/sessions to bypass this control. This is defense-in-depth
+# against casual code enumeration — the real protection is the
+# cryptographically random certificate codes themselves.
+_CERT_VERIFY_WINDOW_SECONDS = 3600
+_CERT_VERIFY_MAX_FAILURES = 10
+_CERT_VERIFY_PRUNE_SECONDS = 24 * 3600
+
+
+def _ensure_cert_verify_attempts_table(conn) -> None:
+    """Lazily create the throttle table on either backend.
+
+    Uses only portable column types so the same DDL works on SQLite and
+    PostgreSQL (the PG schema file is not required to contain this table).
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS cert_verify_attempts (
+            client_key TEXT NOT NULL,
+            attempted_code TEXT NOT NULL,
+            success INTEGER NOT NULL DEFAULT 0,
+            attempted_at TEXT NOT NULL
+        )
+    """)
+
+
+def cert_verify_throttled(client_key: str) -> bool:
+    """True when client_key has too many failed verifications in the window."""
+    conn = get_connection()
+    try:
+        _ensure_cert_verify_attempts_table(conn)
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=_CERT_VERIFY_WINDOW_SECONDS)).isoformat()
+        row = conn.execute("""
+            SELECT COUNT(*) FROM cert_verify_attempts
+            WHERE client_key = ? AND success = 0 AND attempted_at >= ?
+        """, (str(client_key), cutoff)).fetchone()
+        return bool(row and row[0] >= _CERT_VERIFY_MAX_FAILURES)
+    finally:
+        conn.close()
+
+
+def record_cert_verify_attempt(client_key: str, code: str, success: bool) -> None:
+    """Log one verification attempt; opportunistically prune old rows."""
+    conn = get_connection()
+    try:
+        _ensure_cert_verify_attempts_table(conn)
+        conn.execute("""
+            INSERT INTO cert_verify_attempts
+                (client_key, attempted_code, success, attempted_at)
+            VALUES (?, ?, ?, ?)
+        """, (str(client_key), str(code)[:64], 1 if success else 0,
+              datetime.now(timezone.utc).isoformat()))
+        prune_cutoff = (datetime.now(timezone.utc)
+                        - timedelta(seconds=_CERT_VERIFY_PRUNE_SECONDS)).isoformat()
+        conn.execute(
+            "DELETE FROM cert_verify_attempts WHERE attempted_at < ?",
+            (prune_cutoff,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def get_certificate_by_code(cert_code: str):
     """Verifies a certificate code across the platform."""
     create_tables()
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT cert.id, cert.certificate_code, cert.issue_date, cert.grade_honors,
-               cert.verification_hash, c.id, c.title, c.category, c.level, c.duration, c.icon,
-               s.name, s.email,
-               (SELECT es.total_awarded FROM exam_submissions es
-                JOIN exam_papers ep ON ep.id = es.paper_id
-                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
-                  AND es.status = 'approved'
-                ORDER BY es.id DESC LIMIT 1),
-               (SELECT es.total_max FROM exam_submissions es
-                JOIN exam_papers ep ON ep.id = es.paper_id
-                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
-                  AND es.status = 'approved'
-                ORDER BY es.id DESC LIMIT 1),
-               (SELECT es.percentage FROM exam_submissions es
-                JOIN exam_papers ep ON ep.id = es.paper_id
-                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
-                  AND es.status = 'approved'
-                ORDER BY es.id DESC LIMIT 1),
-               (SELECT es.result FROM exam_submissions es
-                JOIN exam_papers ep ON ep.id = es.paper_id
-                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
-                  AND es.status = 'approved'
-                ORDER BY es.id DESC LIMIT 1),
-               (SELECT es.approved_at FROM exam_submissions es
-                JOIN exam_papers ep ON ep.id = es.paper_id
-                WHERE ep.course_id = c.id AND es.student_id = cert.student_id
-                  AND es.status = 'approved'
-                ORDER BY es.id DESC LIMIT 1)
+        SELECT cert.certificate_code, cert.issue_date, cert.grade_honors,
+               c.title, c.level,
+               s.name
         FROM certificates cert
         JOIN courses c ON cert.course_id = c.id
         JOIN students s ON cert.student_id = s.id
@@ -10928,24 +10991,12 @@ def get_certificate_by_code(cert_code: str):
     if not r:
         return None
     return {
-        "id": r[0],
-        "certificate_code": r[1],
-        "issue_date": r[2],
-        "grade_honors": r[3],
-        "verification_hash": r[4],
-        "course_id": r[5],
-        "course_title": r[6],
-        "category": r[7],
-        "level": r[8],
-        "duration": r[9],
-        "icon": r[10],
-        "student_name": r[11],
-        "student_email": r[12],
-        "exam_total_awarded": r[13],
-        "exam_total_max": r[14],
-        "exam_percentage": r[15],
-        "exam_result": r[16],
-        "exam_approved_at": r[17],
+        "certificate_code": r[0],
+        "issue_date": r[1],
+        "grade_honors": r[2],
+        "course_title": r[3],
+        "level": r[4],
+        "student_name": r[5],
     }
 
 # -------------------------------------------------------------

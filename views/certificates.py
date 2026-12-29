@@ -238,22 +238,27 @@ with tab_verify:
     st.markdown("<h4 style='color: #0f172a; font-weight: 700;'>🔍 Official Credential Integrity Verification</h4>", unsafe_allow_html=True)
     st.markdown("<p style='color: #64748b; font-size: 0.9rem;'>Employers, academic institutions, and recruiters can enter any LearnAI Certificate Code to verify authenticity.</p>", unsafe_allow_html=True)
 
-    code_input = st.text_input("Enter Certificate Code:", value="LAI-2026-PYAI-8842", placeholder="e.g. LAI-2026-PYAI-8842")
+    code_input = st.text_input("Enter Certificate Code:", placeholder="e.g. LAI-2026-XXXX-0000")
     if st.button("Verify Credential Authenticity 🛡️", use_container_width=True):
-        res = get_certificate_by_code(code_input)
-        if res:
-            st.success(f"✅ **AUTHENTIC CERTIFICATE VERIFIED!**")
-            st.markdown(f"""
-            <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 12px; padding: 16px; margin-top: 12px;">
-                <div style="font-weight: 800; color: #166534; font-size: 1.05rem;">Student: {res['student_name']}</div>
-                <div style="color: #15803d; font-size: 0.95rem; margin-top: 4px;">Curriculum: <b>{res['course_title']}</b> ({res['level']})</div>
-                <div style="color: #4b5563; font-size: 0.85rem; margin-top: 4px;">Distinction: <b>{res['grade_honors']}</b></div>
-                <div style="color: #1d4ed8; font-size: 0.85rem; margin-top: 4px;">Final Examination: <b>{res.get('exam_result') or 'PASS'} • {fmt_marks(res.get('exam_total_awarded') or 0)}/{fmt_marks(res.get('exam_total_max') or 70)} • {fmt_marks(res.get('exam_percentage') or 0)}%</b></div>
-                <div style="color: #6b7280; font-size: 0.8rem; margin-top: 6px;">Issue Date: {res['issue_date']} • Hash: <code>{res['verification_hash']}</code></div>
-            </div>
-            """, unsafe_allow_html=True)
+        from utils.rate_limit import verification_client_key
+        _ck = verification_client_key()
+        if db.cert_verify_throttled(_ck):
+            st.warning("Too many failed verification attempts. Please try again later.")
         else:
-            st.error(f"❌ Certificate code '{code_input}' was not found in the verified database.")
+            res = get_certificate_by_code(code_input)
+            db.record_cert_verify_attempt(_ck, code_input, bool(res))
+            if res:
+                st.success(f"✅ **AUTHENTIC CERTIFICATE VERIFIED!**")
+                st.markdown(f"""
+                <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 12px; padding: 16px; margin-top: 12px;">
+                    <div style="font-weight: 800; color: #166534; font-size: 1.05rem;">Student: {res['student_name']}</div>
+                    <div style="color: #15803d; font-size: 0.95rem; margin-top: 4px;">Curriculum: <b>{res['course_title']}</b> ({res['level']})</div>
+                    <div style="color: #4b5563; font-size: 0.85rem; margin-top: 4px;">Distinction: <b>{res['grade_honors']}</b></div>
+                    <div style="color: #6b7280; font-size: 0.8rem; margin-top: 6px;">Issue Date: {res['issue_date']} • Code: <code>{res['certificate_code']}</code></div>
+                </div>
+                """, unsafe_allow_html=True)
+            else:
+                st.error(f"❌ Certificate code '{code_input}' was not found in the verified database.")
     st.markdown('</div>', unsafe_allow_html=True)
 
 # -------------------------------------------------------------

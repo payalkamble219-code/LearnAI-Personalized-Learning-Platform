@@ -257,10 +257,10 @@ with tab_leader:
     st.markdown("<h4 style='color: #0f172a; font-weight: 700; margin-top: 10px;'>Global Learner Rankings</h4>", unsafe_allow_html=True)
     st.markdown("<p style='color: #64748b; font-size: 0.9rem;'>Competitive ranking updated in real-time based on total XP points, daily streaks, and quiz performance.</p>", unsafe_allow_html=True)
 
-    leaderboard = get_platform_leaderboard(limit=15)
+    leaderboard = get_platform_leaderboard(limit=15, viewer_id=student_id)
 
     for item in leaderboard:
-        is_me = item["id"] == student_id
+        is_me = item["is_me"]
         border_color = "#4f46e5" if is_me else "#e2e8f0"
         rank_bg = "#fef3c7" if item["rank"] == 1 else ("#f1f5f9" if item["rank"] == 2 else ("#fff7ed" if item["rank"] == 3 else "#ffffff"))
 
@@ -275,17 +275,12 @@ with tab_leader:
                 <div>
                     <b style="color: #0f172a; font-size: 1rem;">{item['name']} {you_tag}</b>
                     <span style="color: #4f46e5; font-size: 0.8rem; font-weight: 700; margin-left: 8px;">{item['tier']}</span>
-                    <div style="color: #64748b; font-size: 0.8rem;">{item.get('goal', 'AI Practitioner')}</div>
                 </div>
             </div>
             <div style="display: flex; gap: 16px; align-items: center;">
                 <div style="text-align: center;">
                     <div style="font-weight: 800; color: #d97706; font-size: 0.95rem;">🔥 {item['streak_days']}d</div>
                     <div style="font-size: 0.68rem; color: #64748b; font-weight: 700;">STREAK</div>
-                </div>
-                <div style="text-align: center;">
-                    <div style="font-weight: 800; color: #059669; font-size: 0.95rem;">{item['avg_quiz']}%</div>
-                    <div style="font-size: 0.68rem; color: #64748b; font-weight: 700;">ACCURACY</div>
                 </div>
                 <div style="text-align: center; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 4px 14px;">
                     <div style="font-weight: 900; color: #4f46e5; font-size: 1.15rem;">⚡ {item['xp_points']}</div>
