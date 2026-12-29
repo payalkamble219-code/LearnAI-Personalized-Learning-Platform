@@ -36,6 +36,18 @@ if maintenance_mode():
             file=_sys.stderr,
         )
         _schema_ready = False
+    else:
+        if not _schema_ready:
+            # Clean False (no exception): the probe ran but found an
+            # uninitialized database — distinguishes SQLite/empty-DB from a
+            # swallowed PG connection error in the Cloud logs.
+            import sys as _sys
+
+            print(
+                "[maintenance-probe] schema probe returned False "
+                "(no exception)",
+                file=_sys.stderr,
+            )
     if not _schema_ready:
         st.title("LearnAI")
         st.info(
