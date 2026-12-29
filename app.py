@@ -16,6 +16,21 @@ if maintenance_mode():
         "🚧 **Maintenance mode is active.** You can browse courses and "
         "learning content, but changes are temporarily disabled."
     )
+    # Ephemeral filesystems (e.g. Streamlit Cloud) can boot with an
+    # uninitialized database. Rendering any page would call create_tables()
+    # and crash, so show a maintenance-only landing page instead. All DB
+    # access below (auth bridge, session checks) is skipped entirely.
+    try:
+        _schema_ready = db.maintenance_schema_present()
+    except Exception:
+        _schema_ready = False
+    if not _schema_ready:
+        st.title("LearnAI")
+        st.info(
+            "🚧 **LearnAI is temporarily under maintenance.**\n\n"
+            "The service will be back shortly. Please check back later."
+        )
+        st.stop()
 
 if "logged_in" not in st.session_state:
     st.session_state["logged_in"] = False

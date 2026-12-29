@@ -1191,6 +1191,28 @@ def _ensure_pg_schema() -> None:
         conn.close()
 
 
+def maintenance_schema_present() -> bool:
+    """Return True when the configured database already has the core schema.
+
+    Read-only probe used during maintenance mode to decide whether pages
+    may render. On SQLite, ephemeral/cloud filesystems can hold an
+    uninitialized database; on PostgreSQL it checks information_schema.
+    Never writes and never runs DDL.
+    """
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        if _db_backend() == "postgres":
+            return _table_exists(cursor, "students")
+        n = cursor.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('students','academic_programs','courses')"
+        ).fetchone()[0]
+        return n >= 3
+    finally:
+        conn.close()
+
+
 def create_tables():
     """Run schema migrations every call; demo seeding runs once per DB path."""
     if _db_backend() == "postgres":

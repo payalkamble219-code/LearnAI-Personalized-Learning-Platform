@@ -299,6 +299,24 @@ class MaintenanceModeTests(unittest.TestCase):
             conn.close()
         self.assertEqual(before, after)
 
+    # --- maintenance_schema_present probe ---------------------------------
+    def test_schema_probe_uninitialized_db(self):
+        """Fresh DB reports not-ready; app renders maintenance-only page."""
+        fresh = str(Path(self.temp_dir.name) / "empty.db")
+        with patch.object(db, "DB_PATH", fresh):
+            db._SCHEMA_READY_PATHS.discard(os.path.abspath(fresh))
+            self._set_flag("true")
+            self.assertFalse(db.maintenance_schema_present())
+            with self.assertRaises(MaintenanceModeError):
+                db.create_tables()
+
+    def test_schema_probe_initialized_db(self):
+        """Migrated DB reports ready; read paths keep working."""
+        self._set_flag("true")
+        self.assertTrue(db.maintenance_schema_present())
+        db.create_tables()
+        self.assertEqual(db.get_student_by_id(self.sid)["name"], "M")
+
     # --- fresh database fail-fast -----------------------------------------
     def test_fresh_db_schema_init_fails_clean_in_maintenance(self):
         """Uninitialized DB + maintenance -> error before any DDL runs."""
