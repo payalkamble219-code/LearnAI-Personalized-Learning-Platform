@@ -1201,16 +1201,25 @@ def create_tables():
     from database.maintenance import MaintenanceModeError, maintenance_mode
 
     db_key = os.path.abspath(DB_PATH)
-    # In maintenance mode a fresh/uninitialized database cannot be brought
-    # up to schema (conditional ALTER TABLEs are blocked by the write
-    # guard). Fail fast before any DDL so no partial schema is left behind;
-    # already-migrated databases pass through harmlessly because their
-    # conditional ALTERs are skipped and CREATE ... IF NOT EXISTS are no-ops.
-    if maintenance_mode() and db_key not in _SCHEMA_READY_PATHS:
-        raise MaintenanceModeError()
-    should_seed = db_key not in _SCHEMA_READY_PATHS
     conn = get_connection()
     cursor = conn.cursor()
+    if maintenance_mode():
+        # Read-only window: probe the actual schema instead of the
+        # per-process _SCHEMA_READY_PATHS set (empty on a fresh process).
+        # A migrated database needs no DDL, migrations or seeding — all of
+        # which are writes the guard would block — so return early after
+        # verifying core tables exist. An uninitialized database fails
+        # before any DDL runs, leaving no partial schema behind.
+        n = cursor.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('students','academic_programs','courses')"
+        ).fetchone()[0]
+        conn.close()
+        if n < 3:
+            raise MaintenanceModeError()
+        _SCHEMA_READY_PATHS.add(db_key)
+        return
+    should_seed = db_key not in _SCHEMA_READY_PATHS
 
     # 1. Students table
     cursor.execute("""

@@ -268,6 +268,37 @@ class MaintenanceModeTests(unittest.TestCase):
         # write keyword inside a real literal is NOT a write
         assert_sql_allowed("SELECT 'DELETE FROM students' AS note")
 
+    # --- read-only pages must not run migrations/seeding ------------------
+    def test_create_tables_and_reads_work_in_maintenance(self):
+        """Regression: homepage path (create_tables -> read) must not hit
+        migrate_academic_schema INSERT OR IGNORE or any write."""
+        # Simulate a fresh process: per-process ready-set is empty.
+        db._SCHEMA_READY_PATHS.discard(os.path.abspath(db.DB_PATH))
+        self._set_flag("true")
+        db.create_tables()  # must not raise
+        self.assertEqual(
+            db.get_featured_courses(limit=3).__class__, list)
+        student = db.get_student_by_id(self.sid)
+        self.assertEqual(student["name"], "M")
+
+    def test_maintenance_skips_migrations_and_seeding(self):
+        """No INSERT OR IGNORE / ALTER / seed writes occur in maintenance."""
+        self._set_flag("true")
+        conn = db.get_connection()
+        try:
+            before = conn.execute(
+                "SELECT COUNT(*) FROM academic_programs").fetchone()[0]
+        finally:
+            conn.close()
+        db.create_tables()
+        conn = db.get_connection()
+        try:
+            after = conn.execute(
+                "SELECT COUNT(*) FROM academic_programs").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(before, after)
+
     # --- fresh database fail-fast -----------------------------------------
     def test_fresh_db_schema_init_fails_clean_in_maintenance(self):
         """Uninitialized DB + maintenance -> error before any DDL runs."""
@@ -277,9 +308,18 @@ class MaintenanceModeTests(unittest.TestCase):
             self._set_flag("true")
             with self.assertRaises(MaintenanceModeError):
                 db.create_tables()
-            # No partial schema: file either absent or zero-byte.
-            self.assertFalse(
-                os.path.exists(fresh) and os.path.getsize(fresh) > 0)
+            # No partial schema: the file may exist (SQLite header pages)
+            # but must contain zero user tables.
+            if os.path.exists(fresh):
+                probe = sqlite3.connect(f"file:{fresh}?mode=ro", uri=True)
+                try:
+                    n = probe.execute(
+                        "SELECT COUNT(*) FROM sqlite_master "
+                        "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchone()[0]
+                finally:
+                    probe.close()
+                self.assertEqual(n, 0)
 
     # --- error type compatibility ----------------------------------------
     def test_error_is_sqlite3_operational_error(self):
