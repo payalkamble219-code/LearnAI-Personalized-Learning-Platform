@@ -113,6 +113,16 @@ def get_pg_pool():
             kwargs={
                 "autocommit": False,
                 "application_name": "learnai",
+                # Bound dead-peer detection: Neon idle-kills TCP connections
+                # server-side, and a half-open socket can hang
+                # check_connection's roundtrip until kernel TCP timeout.
+                # These libpq keepalive/user-timeout params make the OS
+                # declare the peer dead in ~60s/~15s so the pool discards
+                # and replaces the connection instead of stalling.
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+                "tcp_user_timeout": 15000,
             },
             open=True,
         )
