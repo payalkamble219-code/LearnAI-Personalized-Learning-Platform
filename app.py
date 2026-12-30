@@ -20,6 +20,9 @@ if maintenance_mode():
     # uninitialized database. Rendering any page would call create_tables()
     # and crash, so show a maintenance-only landing page instead. All DB
     # access below (auth bridge, session checks) is skipped entirely.
+    import sys as _sys
+
+    print(f"[maintenance-probe] backend={db._db_backend()}", file=_sys.stderr)
     try:
         _schema_ready = db.maintenance_schema_present()
     except Exception as _probe_error:
