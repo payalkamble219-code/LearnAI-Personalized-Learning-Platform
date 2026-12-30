@@ -157,7 +157,6 @@ admin_session = st.session_state.get("admin_session")
 if admin_session:
     if db.is_admin_session_valid(admin_session):
         admin_authenticated = True
-        st.session_state["admin_last_activity"] = int(time.time())
     else:
         st.session_state.pop("admin_session", None)
         st.session_state.pop("admin_last_activity", None)
