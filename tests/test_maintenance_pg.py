@@ -119,6 +119,45 @@ class PGCommitProtectionTests(unittest.TestCase):
             conn.close()
         self.assertEqual(self._count(), 0)
 
+    def test_pool_discards_stale_connection(self):
+        """A server-killed pooled connection must not reach the caller.
+
+        Simulates Neon's idle connection reaping: return a connection to
+        the pool, terminate its backend server-side, then check out again.
+        With check=ConnectionPool.check_connection the pool must discard
+        the dead connection and hand out a working one.
+        """
+        import psycopg  # noqa: PLC0415
+
+        dsn = os.environ["LEARNAI_TEST_DATABASE_URL"]
+        conn = self.pg.get_pooled_wrapped_pg_connection()
+        backend_pid = conn._conn.info.backend_pid
+        conn.close()  # return (now-idle) connection to the pool
+
+        killer = psycopg.connect(dsn, autocommit=True)
+        try:
+            killer.execute(
+                "SELECT pg_terminate_backend(%s)", (backend_pid,))
+        finally:
+            killer.close()
+
+        # Next checkout must yield a working connection, not the corpse.
+        conn2 = self.pg.get_pooled_wrapped_pg_connection()
+        try:
+            row = conn2.execute("SELECT 1").fetchone()
+            self.assertEqual(row[0], 1)
+        finally:
+            conn2.close()
+
+    def test_pool_healthy_connection_roundtrip(self):
+        """Normal checkout/return cycle still works with check enabled."""
+        conn = self.pg.get_pooled_wrapped_pg_connection()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM maint_probe").fetchone()
+            self.assertEqual(row[0], 0)
+        finally:
+            conn.close()
+
     def test_reads_work_while_flag_on(self):
         os.environ[_FLAG] = "true"
         conn = self.pg.get_wrapped_pg_connection()

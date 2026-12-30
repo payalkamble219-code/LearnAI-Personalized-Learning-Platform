@@ -104,6 +104,12 @@ def get_pg_pool():
             min_size=min_size,
             max_size=max_size,
             timeout=timeout,
+            # Validate each pooled connection on checkout: Neon idle-kills
+            # TCP connections server-side, and without this check a stale
+            # (half-open) connection reaches the caller and fails on first
+            # query with "the connection is lost". check_connection issues
+            # a trivial roundtrip; dead conns are discarded and retried.
+            check=ConnectionPool.check_connection,
             kwargs={
                 "autocommit": False,
                 "application_name": "learnai",
