@@ -11932,33 +11932,91 @@ def _course_topic_completion_details(cursor, student_id: int, course_id: int) ->
     enrollment_row = cursor.fetchone()
     enrollment_id = enrollment_row[0] if enrollment_row else None
 
+    # Batched lookups: one query per concern for ALL topics instead of
+    # per-topic round-trips (critical on high-latency PostgreSQL poolers).
+    topic_ids = [topic[0] for topic in topics]
+    placeholders = ",".join("?" for _ in topic_ids)
+
+    progress_rows = cursor.execute(f"""
+        SELECT topic_id, completed FROM topic_progress
+        WHERE student_id = ? AND topic_id IN ({placeholders})
+    """, (student_id, *topic_ids)).fetchall()
+    progress_by_topic = {row[0]: row[1] for row in progress_rows}
+
+    resource_rows = None
+    if enrollment_id:
+        try:
+            resource_rows = cursor.execute(f"""
+                SELECT r.topic_id, r.category,
+                       COUNT(r.id) AS total,
+                       SUM(COALESCE(p.completed, 0)) AS completed
+                FROM topic_resources r
+                LEFT JOIN topic_resource_progress p
+                  ON p.resource_id = r.id
+                 AND p.student_id = ? AND p.enrollment_id = ?
+                WHERE r.topic_id IN ({placeholders})
+                GROUP BY r.topic_id, r.category
+            """, (student_id, enrollment_id, *topic_ids)).fetchall()
+        except sqlite3.OperationalError:
+            # Legacy schemas may lack topic_resources.category and/or
+            # topic_resource_progress. Fall back to best-effort counts.
+            try:
+                resource_rows = cursor.execute(f"""
+                    SELECT r.topic_id, r.category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id IN ({placeholders})
+                    GROUP BY r.topic_id, r.category
+                """, topic_ids).fetchall()
+            except sqlite3.OperationalError:
+                resource_rows = cursor.execute(f"""
+                    SELECT r.topic_id, NULL AS category, COUNT(r.id) AS total, 0 AS completed
+                    FROM topic_resources r
+                    WHERE r.topic_id IN ({placeholders})
+                    GROUP BY r.topic_id
+                """, topic_ids).fetchall()
+
+    resources_by_topic: dict[int, dict] = {}
+    if resource_rows is not None:
+        for topic_id, category, total, completed in resource_rows:
+            bucket = resources_by_topic.setdefault(topic_id, {})
+            bucket[category] = {
+                "resources": int(total or 0),
+                "completed": int(completed or 0),
+            }
+
+    quiz_topic_ids = {
+        row[0] for row in cursor.execute(f"""
+            SELECT DISTINCT q.topic_id
+            FROM topic_quizzes q
+            WHERE q.topic_id IN ({placeholders}) AND q.is_active = 1
+              AND EXISTS (SELECT 1 FROM topic_quiz_questions qq WHERE qq.quiz_id = q.id)
+        """, topic_ids).fetchall()
+    }
+
+    required_categories = ["notes", "videos", "examples", "exercises"]
     remaining = []
     completed_topics = 0
     for topic_id, topic_title, chapter_title, _ch_pos, _t_pos in topics:
-        cursor.execute("""
-            SELECT completed FROM topic_progress
-            WHERE student_id = ? AND topic_id = ?
-        """, (student_id, topic_id))
-        progress = cursor.fetchone()
-        topic_passed = bool(progress and progress[0])
+        topic_passed = bool(progress_by_topic.get(topic_id))
 
-        resource_status = get_topic_resource_category_status(
-            student_id, enrollment_id, topic_id
-        ) if enrollment_id else {
-            "all_required_completed": False,
-            "missing_categories": list(REQUIRED_RESOURCE_CATEGORIES),
-            "incomplete_categories": [],
-        }
-        missing_resources = list(resource_status.get("missing_categories") or [])
-        incomplete_resources = list(resource_status.get("incomplete_categories") or [])
-        resources_complete = bool(resource_status.get("all_required_completed"))
+        if enrollment_id:
+            categories = resources_by_topic.get(topic_id, {})
+            missing_resources = [
+                cat for cat in required_categories
+                if cat not in categories or categories[cat]["resources"] == 0
+            ]
+            incomplete_resources = [
+                cat for cat in required_categories
+                if cat in categories
+                and categories[cat]["completed"] != categories[cat]["resources"]
+            ]
+            resources_complete = not missing_resources and not incomplete_resources
+        else:
+            missing_resources = list(REQUIRED_RESOURCE_CATEGORIES)
+            incomplete_resources = []
+            resources_complete = False
 
-        cursor.execute("""
-            SELECT 1 FROM topic_quizzes q
-            WHERE q.topic_id = ? AND q.is_active = 1
-              AND EXISTS (SELECT 1 FROM topic_quiz_questions qq WHERE qq.quiz_id = q.id)
-        """, (topic_id,))
-        has_quiz = cursor.fetchone() is not None
+        has_quiz = topic_id in quiz_topic_ids
 
         reasons = []
         if missing_resources:
@@ -12002,15 +12060,17 @@ def _course_topic_completion_details(cursor, student_id: int, course_id: int) ->
     }
 
 
-def get_course_completion_status(student_id: int, course_id: int) -> dict:
+def get_course_completion_status(student_id: int, course_id: int, cursor=None) -> dict:
     """Server-side course-completion/final-exam gate status for one student+course.
 
     Includes exact remaining topics/resources and the published exam mapping for
     the requested course only. No UI/session state is trusted.
     """
-    conn = get_connection()
+    own_connection = cursor is None
+    conn = get_connection() if own_connection else None
     try:
-        cursor = conn.cursor()
+        if own_connection:
+            cursor = conn.cursor()
         cursor.execute("""
             SELECT c.id, c.title, c.course_type, c.completion_pct_required,
                    c.is_active, c.publication_status, e.progress_pct
@@ -12104,10 +12164,11 @@ def get_course_completion_status(student_id: int, course_id: int) -> dict:
             "exam_paper": exam_paper,
         }
     finally:
-        conn.close()
+        if own_connection:
+            conn.close()
 
 
-def exam_course_eligible(student_id: int, course_id: int):
+def exam_course_eligible(student_id: int, course_id: int, cursor=None):
     """Server-side Final Exam eligibility for a student+course.
 
     Topic-based courses (academic/skill with active course_topics): every
@@ -12116,7 +12177,7 @@ def exam_course_eligible(student_id: int, course_id: int):
     the course's completion_pct_required â€” same rule certificates use.
     Returns a dict; never raises for ineligibility (only for bad identities).
     """
-    status = get_course_completion_status(student_id, course_id)
+    status = get_course_completion_status(student_id, course_id, cursor=cursor)
     # Preserve legacy keys used by existing callers/tests.
     result = {
         "eligible": bool(status.get("eligible")),
@@ -13026,7 +13087,7 @@ def get_student_final_exam_overview(student_id: int) -> list[dict]:
     try:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT c.id, c.title, c.icon
+            SELECT c.id, c.title, c.icon, c.completion_pct_required, e.progress_pct
             FROM courses c
             JOIN enrollments e ON e.course_id = c.id
             WHERE e.student_id = ? AND c.is_active = 1
@@ -13034,45 +13095,93 @@ def get_student_final_exam_overview(student_id: int) -> list[dict]:
             ORDER BY c.title COLLATE NOCASE
         """, (student_id,))
         courses = cursor.fetchall()
-        overview = []
-        for course_id, course_title, icon in courses:
-            eligibility = exam_course_eligible(student_id, course_id)
-            cursor.execute("""
-                SELECT id, status, total_marks, duration_minutes
-                FROM exam_papers
-                WHERE course_id = ? AND status = 'published'
-                ORDER BY id DESC LIMIT 1
-            """, (course_id,))
-            paper_row = cursor.fetchone()
-            submission = None
-            paper = None
-            if paper_row:
-                paper = {
-                    "id": paper_row[0], "status": paper_row[1],
-                    "total_marks": paper_row[2],
-                    "duration_minutes": paper_row[3],
+        course_ids = [row[0] for row in courses]
+        if not course_ids:
+            return []
+        placeholders = ",".join("?" for _ in course_ids)
+
+        # Batched eligibility inputs: identical rules to
+        # get_course_completion_status / exam_course_eligible, computed for
+        # all enrolled courses in a fixed number of set-based queries.
+        # For topic courses eligibility == every active topic passed; for
+        # legacy courses == enrollment progress_pct >= completion_pct_required.
+        topic_rows = cursor.execute(f"""
+            SELECT ch.course_id, t.id
+            FROM course_topics t
+            JOIN course_chapters ch ON ch.id = t.chapter_id
+            WHERE ch.course_id IN ({placeholders})
+              AND ch.is_active = 1 AND t.is_active = 1
+        """, course_ids).fetchall()
+        topics_by_course: dict[int, list[int]] = {}
+        all_topic_ids = []
+        for course_id, topic_id in topic_rows:
+            topics_by_course.setdefault(course_id, []).append(topic_id)
+            all_topic_ids.append(topic_id)
+
+        passed_topic_ids = set()
+        if all_topic_ids:
+            topic_placeholders = ",".join("?" for _ in all_topic_ids)
+            for topic_id, completed in cursor.execute(f"""
+                SELECT topic_id, completed FROM topic_progress
+                WHERE student_id = ? AND topic_id IN ({topic_placeholders})
+            """, (student_id, *all_topic_ids)).fetchall():
+                if completed:
+                    passed_topic_ids.add(topic_id)
+
+        paper_rows = cursor.execute(f"""
+            SELECT id, course_id, status, total_marks, duration_minutes
+            FROM exam_papers
+            WHERE course_id IN ({placeholders}) AND status = 'published'
+            ORDER BY course_id, id DESC
+        """, course_ids).fetchall()
+        paper_by_course = {}
+        paper_ids = []
+        for paper_id, course_id, status, total_marks, duration in paper_rows:
+            if course_id not in paper_by_course:
+                paper_by_course[course_id] = {
+                    "id": paper_id, "status": status,
+                    "total_marks": total_marks, "duration_minutes": duration,
                 }
-                cursor.execute("""
-                    SELECT id, attempt_no, status, total_awarded,
-                           total_max, percentage, result, approved_at
-                    FROM exam_submissions
-                    WHERE paper_id = ? AND student_id = ?
-                    ORDER BY attempt_no DESC, id DESC LIMIT 1
-                """, (paper_row[0], student_id))
-                row = cursor.fetchone()
-                if row:
-                    submission = {
-                        "id": row[0], "attempt_no": row[1], "status": row[2],
-                        "total_awarded": row[3], "total_max": row[4],
-                        "percentage": row[5], "result": row[6],
-                        "approved_at": row[7],
+                paper_ids.append(paper_id)
+
+        submission_by_paper = {}
+        if paper_ids:
+            paper_placeholders = ",".join("?" for _ in paper_ids)
+            for row in cursor.execute(f"""
+                SELECT id, paper_id, attempt_no, status, total_awarded,
+                       total_max, percentage, result, approved_at
+                FROM exam_submissions
+                WHERE paper_id IN ({paper_placeholders}) AND student_id = ?
+                ORDER BY paper_id, attempt_no DESC, id DESC
+            """, (*paper_ids, student_id)).fetchall():
+                if row[1] not in submission_by_paper:
+                    submission_by_paper[row[1]] = {
+                        "id": row[0], "attempt_no": row[2], "status": row[3],
+                        "total_awarded": row[4], "total_max": row[5],
+                        "percentage": row[6], "result": row[7],
+                        "approved_at": row[8],
                     }
+
+        overview = []
+        for course_id, course_title, icon, completion_pct_required, progress_pct in courses:
+            course_topic_ids = topics_by_course.get(course_id, [])
+            if course_topic_ids:
+                eligible = all(
+                    topic_id in passed_topic_ids for topic_id in course_topic_ids
+                )
+                reason = "" if eligible else "topics_incomplete"
+            else:
+                eligible = (progress_pct or 0) >= completion_pct_required
+                reason = "" if eligible else "course_incomplete"
+
+            paper = paper_by_course.get(course_id)
+            submission = submission_by_paper.get(paper["id"]) if paper else None
             overview.append({
                 "course_id": course_id,
                 "course_title": course_title,
                 "icon": icon,
-                "eligible": bool(eligibility.get("eligible")),
-                "eligibility_reason": eligibility.get("reason"),
+                "eligible": bool(eligible),
+                "eligibility_reason": reason,
                 "paper": paper,
                 "submission": submission,
             })
