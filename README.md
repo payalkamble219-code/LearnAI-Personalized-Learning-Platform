@@ -246,3 +246,16 @@ Email verification continues to work in local/demo mode without SMTP settings; t
 
 ## 📄 License
 MIT License • Created for the LearnAI Platform © 2026.
+
+## 🌐 Live Demo
+
+[🚀 Open LearnAI – Live Application](https://learnai-payal.streamlit.app/)
+
+LearnAI is accessible on desktop, laptop, tablet and mobile devices.
+
+**Features:**
+- AI Personalized Learning
+- Interactive Courses and Quizzes
+- Remedial Learning
+- AI Tutor Assistant
+- Student Progress Analytics
