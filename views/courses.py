@@ -1127,7 +1127,17 @@ with tab_active:
                                                 st.session_state["remedial_topic_id"] = topic["id"]
                                                 st.switch_page("views/remedial.py")
 
-        for mod in (active_course['modules'] if active_course.get("course_type") == "legacy" else []):
+        has_converted_topic_outline = bool(
+            active_course.get("course_type") == "legacy"
+            and outline
+            and any(chapter.get("topics") for chapter in outline)
+        )
+        for mod in (
+            active_course['modules']
+            if active_course.get("course_type") == "legacy"
+            and not has_converted_topic_outline
+            else []
+        ):
             is_done = mod['id'] in completed_ids
             status_icon = "✅" if is_done else "⚪"
 

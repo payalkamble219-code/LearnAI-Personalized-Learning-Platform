@@ -7,6 +7,12 @@
 
 LearnAI is an adaptive, state-of-the-art educational platform designed to tailor curriculum paths, provide continuous AI tutoring, diagnose technical weak areas, and gamify the student learning experience in Artificial Intelligence, Machine Learning, and Data Science.
 
+## Public application
+
+The public Streamlit URL is not available until a hosting deployment is created
+and verified. Do not substitute a local or disposable database URL as the
+production application URL.
+
 ---
 
 ## 🌟 Key Features
