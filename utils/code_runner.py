@@ -17,6 +17,7 @@ import ast
 import os
 import subprocess
 import tempfile
+import sys
 
 
 _BLOCKED_MODULE_ROOTS = frozenset({
@@ -53,6 +54,9 @@ _BLOCKED_ATTRS = frozenset({
 })
 
 _MAX_CODE_LENGTH = 20000
+_DEFAULT_TIMEOUT_SECONDS = 10
+_MAX_TIMEOUT_SECONDS = 10
+_MAX_OUTPUT_CHARS = 10000
 
 
 def screen_python_code(code: str) -> str | None:
@@ -90,6 +94,9 @@ import sys as _sandbox_sys
 _sandbox_temp = _sandbox_os.path.realpath(
     _sandbox_os.environ.get("LEARNAI_SANDBOX_DIR", ".")
 )
+_sandbox_project = _sandbox_os.path.realpath(
+    _sandbox_os.environ.get("LEARNAI_PROJECT_ROOT", "")
+) if _sandbox_os.environ.get("LEARNAI_PROJECT_ROOT") else None
 _sandbox_roots = (_sandbox_temp,) + tuple(
     _sandbox_os.path.realpath(p)
     for p in {
@@ -108,6 +115,9 @@ def _sandbox_allowed(path):
         real = _sandbox_os.path.realpath(_sandbox_os.fspath(path))
     except Exception:
         return False
+    if _sandbox_project:
+        if real == _sandbox_project or real.startswith(_sandbox_project + _sandbox_os.sep):
+            return False
     return any(
         real == root or real.startswith(root + _sandbox_os.sep)
         for root in _sandbox_roots
@@ -197,16 +207,35 @@ _sandbox_sys.addaudithook(_sandbox_hook)
 
 
 def _interpreter_path() -> str | None:
+    """Select a child interpreter without exposing secrets or project state.
+
+    Prefer an explicit project-local venv on Windows/local runs. On POSIX,
+    retain compatibility with a project-local venv, but also allow the
+    Streamlit/host runtime interpreter (`sys.executable`) when it is an
+    executable Python binary. Execution remains isolated in a scrubbed child
+    environment with a temp working directory and audit-hook preamble.
+    """
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if os.name == "nt":
         candidate = os.path.join(project_root, ".venv", "Scripts", "python.exe")
     else:
         candidate = os.path.join(project_root, ".venv", "bin", "python")
-    return candidate if os.path.isfile(candidate) else None
+    if os.path.isfile(candidate):
+        return candidate
+
+    runtime = os.path.realpath(sys.executable) if sys.executable else ""
+    if runtime and os.path.isfile(runtime):
+        return runtime
+    return None
 
 
 def run_python_code_safely(code: str, timeout_seconds: int = 10):
     """Run student code in a screened, timed child process."""
+    try:
+        timeout_seconds = int(timeout_seconds)
+    except (TypeError, ValueError):
+        timeout_seconds = _DEFAULT_TIMEOUT_SECONDS
+    timeout_seconds = max(1, min(timeout_seconds, _MAX_TIMEOUT_SECONDS))
     clean_code = (code or "").strip()
     if not clean_code:
         return {"returncode": 0, "stdout": "", "stderr": "", "executed": False}
@@ -232,9 +261,15 @@ def run_python_code_safely(code: str, timeout_seconds: int = 10):
 
     interpreter = _interpreter_path()
     if not interpreter:
-        raise RuntimeError(
-            "The LearnAI Playground requires the project's .venv Python interpreter."
-        )
+        return {
+            "returncode": None,
+            "stdout": "",
+            "stderr": (
+                "The playground is unavailable because no secure Python "
+                "child interpreter is available in this environment."
+            ),
+            "executed": False,
+        }
 
     with tempfile.TemporaryDirectory(prefix="learnai-python-") as temp_dir:
         script_path = os.path.join(temp_dir, "main.py")
@@ -250,6 +285,7 @@ def run_python_code_safely(code: str, timeout_seconds: int = 10):
             "TMP": temp_dir,
             "TEMP": temp_dir,
             "LEARNAI_SANDBOX_DIR": temp_dir,
+            "LEARNAI_PROJECT_ROOT": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         }
         try:
             result = subprocess.run(
@@ -261,10 +297,12 @@ def run_python_code_safely(code: str, timeout_seconds: int = 10):
                 timeout=timeout_seconds,
                 start_new_session=True,
             )
+            stdout = result.stdout[:_MAX_OUTPUT_CHARS]
+            stderr = result.stderr[:_MAX_OUTPUT_CHARS]
             return {
                 "returncode": result.returncode,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
+                "stdout": stdout,
+                "stderr": stderr,
                 "executed": True,
             }
         except subprocess.TimeoutExpired:
@@ -273,4 +311,14 @@ def run_python_code_safely(code: str, timeout_seconds: int = 10):
                 "stdout": "",
                 "stderr": f"Execution timed out after {timeout_seconds} seconds.",
                 "executed": True,
+            }
+        except OSError as exc:
+            return {
+                "returncode": None,
+                "stdout": "",
+                "stderr": (
+                    "The playground could not start its isolated Python "
+                    f"process ({type(exc).__name__})."
+                ),
+                "executed": False,
             }

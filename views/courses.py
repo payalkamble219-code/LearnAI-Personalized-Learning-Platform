@@ -39,7 +39,18 @@ def _youtube_embed_url(url: str) -> str | None:
 
 def _run_python_code_safely(code: str, timeout_seconds: int = 10):
     """Run student code via the screened sandbox runner in utils.code_runner."""
-    return run_python_code_safely(code, timeout_seconds)
+    try:
+        return run_python_code_safely(code, timeout_seconds)
+    except Exception as error:
+        return {
+            "returncode": None,
+            "stdout": "",
+            "stderr": (
+                "The playground encountered a runtime error and did not execute "
+                f"the code ({type(error).__name__})."
+            ),
+            "executed": False,
+        }
 
 if not hasattr(db, "update_module_completion"):
     importlib.reload(db)
@@ -1198,7 +1209,10 @@ with tab_active:
                         if output.get("stdout"):
                             st.code(output["stdout"], language="python")
                         if output.get("stderr"):
-                            st.code(output["stderr"], language="text")
+                            if output.get("executed") is False:
+                                st.error(output["stderr"])
+                            else:
+                                st.code(output["stderr"], language="text")
                         if output.get("returncode") not in (0, None):
                             st.warning(f"Exit code: {output['returncode']}")
 

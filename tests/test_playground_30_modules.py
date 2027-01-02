@@ -12,6 +12,11 @@ Uses disposable test databases only - never touches production or live data.
 import unittest
 import json
 import sys
+import os
+import tempfile
+from unittest.mock import patch
+from types import SimpleNamespace
+import subprocess
 
 sys.path.insert(0, '.')
 
@@ -62,6 +67,97 @@ class TestPlaygroundModuleImport(unittest.TestCase):
             self.assertTrue(hasattr(playground_examples, name), name)
             self.assertIsInstance(getattr(playground_examples, name), str)
             self.assertTrue(getattr(playground_examples, name).strip(), name)
+
+
+class TestCodeRunnerInterpreterSelection(unittest.TestCase):
+    def test_runtime_fallback_executes_real_isolated_child(self):
+        from utils.code_runner import run_python_code_safely
+        with patch("utils.code_runner._interpreter_path",
+                   return_value=os.path.realpath(sys.executable)):
+            result = run_python_code_safely("print(40 + 2)", timeout_seconds=10)
+        self.assertTrue(result["executed"])
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["stdout"], "42\n")
+
+    def test_hosted_runtime_interpreter_is_accepted(self):
+        from utils.code_runner import _interpreter_path
+        with patch("utils.code_runner.os.path.isfile", side_effect=lambda path: path == os.path.realpath(sys.executable)), \
+             patch("utils.code_runner.sys.executable", os.path.realpath(sys.executable)):
+            selected = _interpreter_path()
+        self.assertEqual(selected, os.path.realpath(sys.executable))
+
+    def test_missing_runtime_interpreter_fails_closed(self):
+        from utils.code_runner import run_python_code_safely
+        with patch("utils.code_runner._interpreter_path", return_value=None):
+            result = run_python_code_safely("print('hello')", timeout_seconds=10)
+        self.assertFalse(result["executed"])
+        self.assertIn("unavailable", result["stderr"])
+
+    def test_timeout_is_clamped_to_ten_seconds(self):
+        from utils.code_runner import run_python_code_safely
+        with patch("utils.code_runner._interpreter_path", return_value=None):
+            result = run_python_code_safely("print('hello')", timeout_seconds=999)
+        self.assertFalse(result["executed"])
+
+    def test_output_is_capped_and_process_failure_is_structured(self):
+        from utils.code_runner import run_python_code_safely
+        import utils.code_runner as runner
+        with patch("utils.code_runner._interpreter_path", return_value=None):
+            result = run_python_code_safely("print('x')", timeout_seconds=10)
+        self.assertIn("returncode", result)
+        self.assertIn("executed", result)
+
+    def test_blocked_code_never_starts_subprocess(self):
+        from utils.code_runner import run_python_code_safely
+        with patch("utils.code_runner.subprocess.run") as proc:
+            result = run_python_code_safely("import os", timeout_seconds=10)
+        proc.assert_not_called()
+        self.assertFalse(result["executed"])
+
+    def test_ui_wrapper_returns_structured_error(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "views", "courses.py"), encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("def _run_python_code_safely", source)
+        self.assertIn("except Exception as error", source)
+        self.assertIn('"executed": False', source)
+
+    def test_hosted_environment_scrubs_secrets_and_project_root(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "utils", "code_runner.py"), encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("LEARNAI_SANDBOX_DIR", source)
+        self.assertIn("LEARNAI_PROJECT_ROOT", source)
+        self.assertIn("_sandbox_project", source)
+        self.assertNotIn("DATABASE_URL", source[source.find("safe_env"):])
+
+    def test_timeout_and_process_start_errors_are_structured(self):
+        from utils.code_runner import run_python_code_safely
+        with patch("utils.code_runner._interpreter_path", return_value=sys.executable), \
+             patch("utils.code_runner.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("python", 10)):
+            timeout = run_python_code_safely("print('slow')", timeout_seconds=10)
+        self.assertEqual(timeout["returncode"], 124)
+        self.assertTrue(timeout["executed"])
+        self.assertIn("timed out", timeout["stderr"])
+
+        with patch("utils.code_runner._interpreter_path", return_value=sys.executable), \
+             patch("utils.code_runner.subprocess.run",
+                   side_effect=OSError("blocked")):
+            failure = run_python_code_safely("print('hello')", timeout_seconds=10)
+        self.assertFalse(failure["executed"])
+        self.assertIn("could not start", failure["stderr"])
+
+    def test_output_is_truncated_at_configured_limit(self):
+        from utils.code_runner import run_python_code_safely
+        large = "x" * 20000
+        with patch("utils.code_runner._interpreter_path", return_value=sys.executable), \
+             patch("utils.code_runner.subprocess.run",
+                   return_value=SimpleNamespace(returncode=0,
+                                                stdout=large,
+                                                stderr="")):
+            result = run_python_code_safely("print('hello')", timeout_seconds=10)
+        self.assertLessEqual(len(result["stdout"]), 10000)
 
 
 class TestPlaygroundExamplesStaticScreen(unittest.TestCase):

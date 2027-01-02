@@ -150,6 +150,12 @@ The Student, Parent, and Teacher demo login buttons remain available. To enable 
 ### Code Execution Security
 Student Python code runs via `utils/code_runner.py` in a child interpreter (`python -I`, scrubbed environment, temporary working directory, 10-second timeout). Before execution, the source is screened by AST for banned imports/attributes (e.g. `os`, `sys`, `subprocess`, `socket`, `ctypes`, `importlib`, `pathlib`, `builtins`), and at runtime an audit hook denies `open`, `os.*`, `subprocess`, `sys.*`, `socket`, `ctypes`, `importlib` and related calls. On Linux, RLIMIT_CPU/AS/FSIZE/NPROC limits are applied when available. This is defense-in-depth, **not** a hardened security boundary: determined code may still find interpreter-level escapes. Do not run untrusted code on a shared/production host without an additional OS-level sandbox (container, seccomp, or separate runner service).
 
+The playground prefers a project-local `.venv` interpreter for local Windows
+development. On hosted POSIX environments it uses the host runtime
+`sys.executable` as a child interpreter, with a scrubbed environment and
+temporary working directory. The child process is prohibited from reading
+outside its sandbox or the project/application root.
+
 ---
 
 ## ⚙️ Environment Variables and Streamlit Secrets
