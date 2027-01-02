@@ -6646,7 +6646,8 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
                 "correct_answer": correct, "explanation": explanation,
             })
         percentage = round(score * 100 / total, 1)
-        passed = percentage >= quiz[1]
+        mastery_pct = _topic_mastery_threshold(quiz[1])
+        passed = percentage >= mastery_pct
         cursor.execute("""
             INSERT INTO topic_quiz_attempts (
                 quiz_id, student_id, answers_json, score, total_marks, percentage, passed
@@ -6661,7 +6662,6 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
         # teacher's stricter passing_pct) completes the topic in
         # topic_progress. Completion is sticky — later failed retakes do
         # not revoke it, and XP is awarded only on first completion.
-        mastery_pct = _topic_mastery_threshold(quiz[1])
         topic_completed = _record_topic_mastery_completion(
             cursor, student_id, quiz[2], quiz[0], percentage, mastery_pct)
         remedial_eligible = False
@@ -6675,12 +6675,24 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
                 and ev_acc < _REMEDIAL_MAX_ACCURACY
             )
         conn.commit()
+        remedial_plan_id = None
+        if remedial_eligible:
+            try:
+                remedial_plan = get_or_create_remedial_plan(
+                    student_id, quiz[0]
+                )
+                remedial_plan_id = remedial_plan["id"]
+            except (PermissionError, ValueError, sqlite3.Error):
+                # The quiz attempt remains saved and authoritative. A plan
+                # should never be fabricated or replace quiz history.
+                remedial_plan_id = None
         result = {
             "attempt_id": attempt_id, "score": score, "total_marks": total,
             "percentage": percentage, "passed": passed, "feedback": feedback,
             "topic_completed": topic_completed,
             "mastery_pct": mastery_pct,
             "remedial_eligible": remedial_eligible,
+            "remedial_plan_id": remedial_plan_id,
         }
         course_id = quiz[2]
     except Exception:

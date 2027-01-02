@@ -1075,6 +1075,9 @@ with tab_active:
                                                     f"topic_quiz_result_{quiz_data['id']}"
                                                 ] = quiz_result
                                                 st.session_state[quiz_started_key] = False
+                                                if quiz_result.get("remedial_eligible"):
+                                                    st.session_state["remedial_topic_id"] = topic["id"]
+                                                    st.switch_page("views/remedial.py")
                                                 st.rerun()
                                     previous_result = st.session_state.get(
                                         f"topic_quiz_result_{quiz_data['id']}"

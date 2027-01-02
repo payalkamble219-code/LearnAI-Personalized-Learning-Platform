@@ -299,14 +299,14 @@ class SequentialTopicTests(unittest.TestCase):
 
     # ---------- 11. threshold behaviour ----------
 
-    def test_75_percent_passes_quiz_but_does_not_complete_topic(self):
+    def test_75_percent_fails_below_platform_mastery_floor(self):
         # Q2: 4 questions @25% each; 3 correct = 75% >= passing_pct 70
-        # but < 80% mastery floor -> passed=True, topic_completed=False.
+        # but < 80% mastery floor -> passed=False, topic_completed=False.
         db.submit_topic_quiz_attempt(self.s1, self.q1, self._answers(self.q1))
         self._complete_all_resources(self.t_second)
         res = db.submit_topic_quiz_attempt(
             self.s1, self.q2, self._answers(self.q2, wrong=(3,)))
-        self.assertTrue(res["passed"])
+        self.assertFalse(res["passed"])
         self.assertEqual(res["percentage"], 75.0)
         self.assertFalse(res["topic_completed"])
         self.assertFalse(self._completed(self.s1, self.t_second))
@@ -512,14 +512,14 @@ class QuizResultLabelViewTests(unittest.TestCase):
         parts += [str(c.value) for c in getattr(at, "caption", [])]
         return "\n".join(parts)
 
-    def test_75pct_shows_quiz_passed_but_not_completed(self):
+    def test_75pct_shows_keep_practicing_below_mastery(self):
         at = self._apptest({
-            "passed": True, "score": 3, "total_marks": 4,
+            "passed": False, "score": 3, "total_marks": 4,
             "percentage": 75.0, "topic_completed": False,
             "mastery_pct": 80, "feedback": []})
         text = self._all_text(at)
-        self.assertIn("Quiz passed: 3/4 (75.0%)", text)
-        self.assertIn("completes at 80% or higher", text)
+        self.assertIn("Keep practicing", text)
+        self.assertIn("3/4 (75.0%)", text)
         self.assertNotIn("Topic completed!", text)
 
     def test_100pct_shows_topic_completed(self):
