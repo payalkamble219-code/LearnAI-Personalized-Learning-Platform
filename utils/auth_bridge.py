@@ -1,8 +1,7 @@
 """Streamlit wrapper for the auth session bridge component.
 
-The component stores the signed session token (see ``utils.session_token``)
-in the browser's localStorage and reports it back on each fresh session so
-``app.py`` can restore ``st.session_state`` after a reload or restart.
+The component stores the signed restore token in browser sessionStorage.
+It survives page reloads but intentionally requires login after browser restart.
 """
 import json
 

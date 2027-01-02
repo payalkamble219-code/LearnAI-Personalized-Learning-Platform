@@ -768,6 +768,15 @@ def render_remedial_page():
             st.warning(_tr(language, "teacher_review"))
 
     plans = db.get_student_remedial_plans(student_id)
+    target_topic_id = st.session_state.pop("remedial_topic_id", None) if hasattr(st.session_state, "pop") else None
+    if target_topic_id is not None:
+        if not any(p["topic_id"] == target_topic_id for p in plans):
+            try:
+                db.get_or_create_remedial_plan(student_id, int(target_topic_id))
+            except (PermissionError, ValueError, sqlite3.Error) as error:
+                st.info(str(error))
+            else:
+                plans = db.get_student_remedial_plans(student_id)
 
     st.markdown(
         f"<h3 style='color: #0f172a; font-weight: 800;'>"

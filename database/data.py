@@ -283,6 +283,107 @@ def verify_password(plain_password: str, stored_password: str) -> bool:
     return hmac.compare_digest(legacy, stored_password)
 
 
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 15 * 60
+LOGIN_FAILED_WINDOW_SECONDS = 30 * 60
+
+
+def _ensure_login_attempt_table(cursor):
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_login_attempts (
+            identifier TEXT PRIMARY KEY,
+            failed_count INTEGER NOT NULL DEFAULT 0,
+            locked_until REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        )
+    """)
+
+
+def is_login_locked(identifier: str) -> bool:
+    """Return whether an account identifier is in a server-side login cooldown."""
+    clean = (identifier or "").strip().lower()
+    if not clean:
+        return False
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        _ensure_login_attempt_table(cursor)
+        row = cursor.execute(
+            "SELECT failed_count, locked_until, updated_at FROM auth_login_attempts "
+            "WHERE identifier = ?", (clean,)
+        ).fetchone()
+        if not row:
+            conn.commit()
+            return False
+        now = time.time()
+        if float(row[1] or 0) > now:
+            return True
+        if (float(row[2] or 0) + LOGIN_FAILED_WINDOW_SECONDS <= now
+                or int(row[0] or 0) >= LOGIN_MAX_FAILED_ATTEMPTS):
+            cursor.execute(
+                "DELETE FROM auth_login_attempts WHERE identifier = ?", (clean,)
+            )
+            conn.commit()
+        return False
+    finally:
+        conn.close()
+
+
+def record_failed_login(identifier: str) -> bool:
+    """Increment failed attempts and return True once the identifier is locked."""
+    clean = (identifier or "").strip().lower()
+    if not clean:
+        return False
+    now = time.time()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        _ensure_login_attempt_table(cursor)
+        row = cursor.execute(
+            "SELECT failed_count, locked_until, updated_at FROM auth_login_attempts "
+            "WHERE identifier = ?", (clean,)
+        ).fetchone()
+        stale = bool(row and float(row[2] or 0) + LOGIN_FAILED_WINDOW_SECONDS <= now)
+        failed_count = (1 if not row or stale else int(row[0] or 0) + 1)
+        locked_until = now + LOGIN_LOCKOUT_SECONDS if (
+            failed_count >= LOGIN_MAX_FAILED_ATTEMPTS
+        ) else 0
+        if row:
+            cursor.execute(
+                "UPDATE auth_login_attempts "
+                "SET failed_count = ?, locked_until = ?, updated_at = ? "
+                "WHERE identifier = ?",
+                (failed_count, locked_until, now, clean),
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO auth_login_attempts "
+                "(identifier, failed_count, locked_until, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (clean, failed_count, locked_until, now),
+            )
+        conn.commit()
+        return failed_count >= LOGIN_MAX_FAILED_ATTEMPTS
+    finally:
+        conn.close()
+
+
+def clear_failed_logins(identifier: str) -> None:
+    clean = (identifier or "").strip().lower()
+    if not clean:
+        return
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        _ensure_login_attempt_table(cursor)
+        cursor.execute(
+            "DELETE FROM auth_login_attempts WHERE identifier = ?", (clean,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _upgrade_legacy_password_hash(
     table: str, row_id: int, plain_password: str, stored_password: str
 ) -> None:
@@ -1273,6 +1374,15 @@ def create_tables():
         if col_name not in columns:
             cursor.execute(f"ALTER TABLE students ADD COLUMN {col_name} {col_def}")
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_login_attempts (
+            identifier TEXT PRIMARY KEY,
+            failed_count INTEGER NOT NULL DEFAULT 0,
+            locked_until REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        )
+    """)
+
     # 2. Courses table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS courses (
@@ -2141,10 +2251,11 @@ def register_student(
 def login_student(email: str, password: str):
     """Authenticates student. Supports both hashed and legacy plaintext passwords."""
     create_tables()
+    email_clean = email.strip().lower()
+    if is_login_locked(email_clean):
+        return None
     conn = get_connection()
     cursor = conn.cursor()
-
-    email_clean = email.strip().lower()
     cursor.execute("""
         SELECT id, name, email, password, goal, skill_level, streak_days, xp_points, avatar
         FROM students WHERE email = ?
@@ -2154,11 +2265,13 @@ def login_student(email: str, password: str):
     conn.close()
 
     if not row:
+        record_failed_login(email_clean)
         return None
 
     stored_pass = row[3]
     if verify_password(password, stored_pass):
         _upgrade_legacy_password_hash("students", row[0], password, stored_pass)
+        clear_failed_logins(email_clean)
         return {
             "id": row[0],
             "name": row[1],
@@ -2169,6 +2282,7 @@ def login_student(email: str, password: str):
             "xp_points": row[7] or 100,
             "avatar": row[8] or "🎓"
         }
+    record_failed_login(email_clean)
     return None
 
 
@@ -6550,12 +6664,23 @@ def submit_topic_quiz_attempt(student_id: int, quiz_id: int, answers: dict) -> d
         mastery_pct = _topic_mastery_threshold(quiz[1])
         topic_completed = _record_topic_mastery_completion(
             cursor, student_id, quiz[2], quiz[0], percentage, mastery_pct)
+        remedial_eligible = False
+        if not passed and not topic_completed:
+            _, ev_seen, ev_missed = _remedial_evidence(
+                cursor, student_id, quiz[0]
+            )
+            ev_acc = round((ev_seen - ev_missed) * 100 / ev_seen, 1) if ev_seen else 0.0
+            remedial_eligible = (
+                ev_missed >= _REMEDIAL_MIN_MISSES
+                and ev_acc < _REMEDIAL_MAX_ACCURACY
+            )
         conn.commit()
         result = {
             "attempt_id": attempt_id, "score": score, "total_marks": total,
             "percentage": percentage, "passed": passed, "feedback": feedback,
             "topic_completed": topic_completed,
             "mastery_pct": mastery_pct,
+            "remedial_eligible": remedial_eligible,
         }
         course_id = quiz[2]
     except Exception:
@@ -7166,7 +7291,14 @@ def get_student_remedial_plans(student_id: int):
             SELECT p.id, p.student_id, p.topic_id, p.course_id, p.status,
                    p.current_level, p.cycle_count, p.evidence_json,
                    p.created_at, p.updated_at, t.title, c.title,
-                   tp.completed
+                   tp.completed,
+                   EXISTS (
+                       SELECT 1 FROM remedial_attempts a
+                       JOIN remedial_quizzes rq ON rq.id = a.quiz_id
+                       WHERE rq.plan_id = p.id
+                         AND a.student_id = p.student_id
+                         AND a.passed = 1
+                   ) AS has_passed_retest
             FROM remedial_plans p
             JOIN course_topics t ON t.id = p.topic_id
             JOIN courses c ON c.id = p.course_id
@@ -7177,7 +7309,13 @@ def get_student_remedial_plans(student_id: int):
         """, (student_id,)).fetchall()
         return [{
             "id": r[0], "student_id": r[1], "topic_id": r[2],
-            "course_id": r[3], "status": r[4], "current_level": r[5],
+            "course_id": r[3],
+            "status": (
+                "completed"
+                if r[4] == "lessons_completed" and r[13]
+                else r[4]
+            ),
+            "current_level": r[5],
             "cycle_count": r[6],
             "evidence": json.loads(r[7] or "[]"),
             "created_at": r[8], "updated_at": r[9],
@@ -7204,6 +7342,11 @@ def get_remedial_plan_for_student(student_id: int, plan_id: int,
             raise PermissionError("Remedial plan not found.")
         plan = _plan_to_dict(row, _fetch_lessons(
             cursor, plan_id, cycle=lessons_cycle))
+        if (
+            plan["status"] == "lessons_completed"
+            and _remedial_plan_has_passed_attempt(cursor, student_id, plan_id)
+        ):
+            plan["status"] = "completed"
         topic = cursor.execute("""
             SELECT t.title, ch.title, c.title
             FROM course_topics t
@@ -7295,15 +7438,34 @@ def get_or_create_remedial_plan(student_id: int, topic_id: int) -> dict:
         }
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
+        if _db_backend() == "postgres":
+            cursor.execute("SELECT id FROM students WHERE id = ? FOR UPDATE", (student_id,))
         # Re-verify inside the write transaction (TOCTOU guard).
         _remedial_topic_context(cursor, student_id, topic_id)
-        cursor.execute("""
-            INSERT INTO remedial_plans (
-                student_id, topic_id, course_id, status, current_level,
-                cycle_count, evidence_json
-            ) VALUES (?, ?, ?, 'active', 1, 0, ?)
-        """, (student_id, topic_id, context["course_id"],
-              json.dumps(evidence_snapshot, ensure_ascii=False)))
+        existing_tx = cursor.execute(
+            "SELECT id FROM remedial_plans WHERE student_id = ? AND topic_id = ?",
+            (student_id, topic_id),
+        ).fetchone()
+        if existing_tx:
+            conn.rollback()
+            return get_remedial_plan_for_student(student_id, existing_tx[0])
+        try:
+            cursor.execute("""
+                INSERT INTO remedial_plans (
+                    student_id, topic_id, course_id, status, current_level,
+                    cycle_count, evidence_json
+                ) VALUES (?, ?, ?, 'active', 1, 0, ?)
+            """, (student_id, topic_id, context["course_id"],
+                  json.dumps(evidence_snapshot, ensure_ascii=False)))
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            existing_row = conn.execute(
+                "SELECT id FROM remedial_plans WHERE student_id = ? AND topic_id = ?",
+                (student_id, topic_id),
+            ).fetchone()
+            if existing_row:
+                return get_remedial_plan_for_student(student_id, existing_row[0])
+            raise
         plan_id = cursor.lastrowid
         for lesson in lessons:
             cursor.execute("""
@@ -7977,15 +8139,28 @@ def get_or_create_remedial_retest(student_id: int, plan_id: int) -> dict:
 
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
-        # Re-verify inside the write transaction.
+        # Acquire row lock on PostgreSQL first so concurrent retest/submit requests serialize.
+        plan_lock_sql = (
+            "SELECT status FROM remedial_plans WHERE id = ? FOR UPDATE"
+            if _db_backend() == "postgres"
+            else "SELECT status FROM remedial_plans WHERE id = ?"
+        )
+        latest = cursor.execute(plan_lock_sql, (plan_id,)).fetchone()
         _remedial_plan_row_for_student(cursor, student_id, plan_id)
-        latest = cursor.execute("""
-            SELECT id FROM remedial_plans WHERE id = ?
-        """, (plan_id,)).fetchone()
-        if not latest or cursor.execute(
-            "SELECT status FROM remedial_plans WHERE id = ?",
-            (plan_id,)).fetchone()[0] != "lessons_completed":
+        if not latest or latest[0] != "lessons_completed":
             raise PermissionError("This remedial plan is no longer active.")
+        if _remedial_plan_has_passed_attempt(cursor, student_id, plan_id):
+            raise PermissionError("This remedial retest has already been passed.")
+        existing_tx = cursor.execute("""
+            SELECT id FROM remedial_quizzes
+            WHERE plan_id = ? AND is_active = 1
+            ORDER BY id DESC LIMIT 1
+        """, (plan_id,)).fetchone()
+        if existing_tx:
+            payload = _retest_quiz_payload(cursor, existing_tx[0])
+            if payload and len(payload["questions"]) == RETEST_SIZE:
+                conn.rollback()
+                return payload
         cursor.execute("""
             INSERT INTO remedial_quizzes (plan_id, title, passing_pct, is_active)
             VALUES (?, ?, ?, 1)
@@ -8041,8 +8216,17 @@ def submit_remedial_quiz_attempt(
         """, (quiz_id,)).fetchone()
         if not quiz or not quiz[2]:
             raise PermissionError("This retest is unavailable.")
+        locked_plan_id = quiz[0]
+        if _db_backend() == "postgres":
+            cursor.execute("SELECT id FROM remedial_plans WHERE id = ? FOR UPDATE", (locked_plan_id,))
+            quiz = cursor.execute("""
+                SELECT rq.plan_id, rq.title, rq.is_active
+                FROM remedial_quizzes rq WHERE rq.id = ?
+            """, (quiz_id,)).fetchone()
+            if not quiz or not quiz[2] or quiz[0] != locked_plan_id:
+                raise PermissionError("This retest is unavailable.")
         plan = _remedial_plan_row_for_student(cursor, student_id, quiz[0])
-        if plan[4] != "lessons_completed":
+        if plan[4] != "lessons_completed" or _remedial_plan_has_passed_attempt(cursor, student_id, quiz[0]):
             raise PermissionError(
                 "Complete all three remedial levels before the retest."
             )
@@ -8415,6 +8599,7 @@ def get_student_enrollments(student_id: int):
             )
             enrolled.append({
                 "id": row[0],
+                "course_id": row[0],
                 "title": row[1],
                 "slug": row[2],
                 "category": row[3],
@@ -9074,9 +9259,11 @@ def authenticate_parent(login_identifier: str, password: str):
     Returns: (parent_dict, student_dict) or (None, None)
     """
     create_tables()
+    clean_id = login_identifier.strip().lower()
+    if is_login_locked(clean_id):
+        return None, None
     conn = get_connection()
     cursor = conn.cursor()
-    clean_id = login_identifier.strip().lower()
 
     # Check 1: Direct parent email
     cursor.execute("""
@@ -9103,6 +9290,7 @@ def authenticate_parent(login_identifier: str, password: str):
 
     if row and verify_password(password, row[4]):
         _upgrade_legacy_password_hash("parents", row[0], password, row[4])
+        clear_failed_logins(clean_id)
         parent_dict = {
             "id": row[0],
             "student_id": row[1],
@@ -9122,6 +9310,7 @@ def authenticate_parent(login_identifier: str, password: str):
         }
         return parent_dict, student_dict
 
+    record_failed_login(clean_id)
     return None, None
 
 
@@ -9216,9 +9405,11 @@ def register_parent(
 def authenticate_teacher(email: str, password: str):
     """Authenticates teacher via email and password."""
     create_tables()
+    clean_email = email.strip().lower()
+    if is_login_locked(clean_email):
+        return None
     conn = get_connection()
     cursor = conn.cursor()
-    clean_email = email.strip().lower()
 
     cursor.execute("""
         SELECT id, name, email, password, department, avatar, created_at,
@@ -9230,12 +9421,14 @@ def authenticate_teacher(email: str, password: str):
 
     if row and verify_password(password, row[3]):
         _upgrade_legacy_password_hash("teachers", row[0], password, row[3])
+        clear_failed_logins(clean_email)
         return {
             "id": row[0], "name": row[1], "email": row[2],
             "department": row[4], "avatar": row[5], "created_at": row[6],
             "profession": row[7], "specialization": row[8],
             "experience_years": row[9],
         }
+    record_failed_login(clean_email)
     return None
 
 

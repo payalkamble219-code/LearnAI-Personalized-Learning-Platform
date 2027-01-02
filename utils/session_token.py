@@ -19,12 +19,24 @@ import os
 import secrets
 import time
 
+from utils.config import get_config_value
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SECRET_PATH = os.path.join(_ROOT, "session_secret.key")
-_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60  # 30 days
+_TOKEN_TTL_SECONDS = 8 * 60 * 60  # 8 hours
+_MAX_TOKEN_TTL_SECONDS = 8 * 60 * 60
+_SESSION_SECRET_ENV = "LEARNAI_SESSION_SECRET"
 
 
 def _secret() -> bytes:
+    configured = get_config_value(_SESSION_SECRET_ENV, "").strip()
+    if len(configured) >= 32:
+        return configured.encode("utf-8")
+    if get_config_value("LEARNAI_DB_BACKEND", "sqlite").strip().lower() == "postgres":
+        raise RuntimeError(
+            "LEARNAI_SESSION_SECRET must be configured with at least 32 characters "
+            "for PostgreSQL deployments."
+        )
     try:
         with open(_SECRET_PATH, "rb") as fh:
             data = fh.read().strip()
@@ -60,7 +72,26 @@ def issue_portal_token(role: str, ttl: int = _TOKEN_TTL_SECONDS, **fields) -> st
     ``pid``/``sid`` (parent + linked student) or ``sess`` (admin session dict,
     itself HMAC-signed and expiring — the token only transports it).
     """
-    payload = {"v": 1, "role": role, "exp": int(time.time()) + int(ttl)}
+    if role not in ("student", "teacher", "parent", "admin"):
+        raise ValueError("Unsupported portal role")
+    try:
+        requested_ttl = int(ttl)
+        ttl_seconds = (
+            requested_ttl
+            if requested_ttl <= 0
+            else min(requested_ttl, _MAX_TOKEN_TTL_SECONDS)
+        )
+    except (TypeError, ValueError):
+        ttl_seconds = _TOKEN_TTL_SECONDS
+    now = int(time.time())
+    payload = {
+        "v": 1,
+        "role": role,
+        "aud": role,
+        "iat": now,
+        "jti": secrets.token_hex(16),
+        "exp": now + ttl_seconds,
+    }
     payload.update(fields)
     body = _b64e(json.dumps(payload, separators=(",", ":")).encode())
     sig = _b64e(hmac.new(_secret(), body.encode(), hashlib.sha256).digest())
@@ -84,14 +115,19 @@ def validate_portal_token(token) -> dict | None:
         payload = json.loads(_b64d(body))
     except (ValueError, json.JSONDecodeError):
         return None
-    if payload.get("v") != 1 or int(payload.get("exp", 0)) < time.time():
+    exp = payload.get("exp")
+    if payload.get("v") != 1 or not isinstance(exp, int) or exp <= int(time.time()):
         return None
     role = payload.get("role") or ("student" if isinstance(payload.get("uid"), int) else None)
-    if role == "student" and isinstance(payload.get("uid"), int):
+    if payload.get("aud") is not None and payload.get("aud") != role:
+        return None
+    if role == "student" and type(payload.get("uid")) is int and payload["uid"] > 0:
         return {"role": "student", "id": payload["uid"], "sid": None, "sess": None}
-    if role == "teacher" and isinstance(payload.get("tid"), int):
+    if role == "teacher" and type(payload.get("tid")) is int and payload["tid"] > 0:
         return {"role": "teacher", "id": payload["tid"], "sid": None, "sess": None}
-    if role == "parent" and isinstance(payload.get("pid"), int):
+    if (role == "parent" and type(payload.get("pid")) is int
+            and payload["pid"] > 0 and type(payload.get("sid")) is int
+            and payload["sid"] > 0):
         return {"role": "parent", "id": payload["pid"],
                 "sid": payload.get("sid"), "sess": None}
     if role == "admin" and isinstance(payload.get("sess"), dict):
@@ -113,8 +149,14 @@ def validate_student_token(token) -> int | None:
         payload = json.loads(_b64d(body))
     except (ValueError, json.JSONDecodeError):
         return None
-    if payload.get("v") != 1 or not isinstance(payload.get("uid"), int):
+    if (payload.get("v") != 1 or type(payload.get("uid")) is not int
+            or payload["uid"] <= 0):
         return None
-    if int(payload.get("exp", 0)) < time.time():
+    exp = payload.get("exp")
+    if not isinstance(exp, int) or exp <= int(time.time()):
+        return None
+    if payload.get("role") not in (None, "student"):
+        return None
+    if payload.get("aud") not in (None, "student"):
         return None
     return payload["uid"]

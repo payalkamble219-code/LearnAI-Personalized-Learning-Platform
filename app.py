@@ -6,8 +6,13 @@ import database.data as db
 from utils.auth_bridge import auth_bridge_component
 from utils.session_roles import clear_other_role_sessions
 from utils.session_token import validate_portal_token
+from utils.deployment_checks import validate_deployment_config
 
 st.set_page_config(page_title="LearnAI – AI Learning Platform", page_icon="📚", layout="wide")
+
+# Fail fast before authentication or database access when a public PostgreSQL
+# deployment is missing required connection or session-secret configuration.
+validate_deployment_config()
 
 from database.maintenance import maintenance_mode
 

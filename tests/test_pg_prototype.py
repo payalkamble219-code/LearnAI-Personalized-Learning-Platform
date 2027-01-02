@@ -8,6 +8,15 @@ import os
 import unittest
 
 from database import pg
+try:
+    from tests.postgres_test_config import disposable_pg_url
+except ModuleNotFoundError:
+    from postgres_test_config import disposable_pg_url
+
+
+PG_TEST_URL = disposable_pg_url(
+    os.environ, "LEARNAI_PG_TEST_URL"
+)
 
 
 class TestPlaceholderTranslation(unittest.TestCase):
@@ -76,8 +85,8 @@ class TestConfig(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("DATABASE_URL"),
-    "DATABASE_URL not set — skipping live PostgreSQL integration tests",
+    PG_TEST_URL,
+    "LEARNAI_PG_TEST_URL not set — skipping live PostgreSQL integration tests",
 )
 class TestPostgresIntegration(unittest.TestCase):
     """Live tests against a disposable Neon database.
@@ -88,6 +97,7 @@ class TestPostgresIntegration(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        os.environ["DATABASE_URL"] = PG_TEST_URL
         cls.conn = pg.get_pg_connection()
 
     @classmethod
@@ -168,11 +178,12 @@ class TestPostgresIntegration(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("DATABASE_URL"),
-    "DATABASE_URL not set — skipping pool integration tests",
+    PG_TEST_URL,
+    "LEARNAI_PG_TEST_URL not set — skipping pool integration tests",
 )
 class TestPostgresPool(unittest.TestCase):
     def test_pool_checkout_and_return(self):
+        os.environ["DATABASE_URL"] = PG_TEST_URL
         pool = pg.get_pg_pool()
         try:
             with pool.connection() as conn:

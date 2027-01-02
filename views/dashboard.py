@@ -1,5 +1,6 @@
 import streamlit as st
 import importlib
+from html import escape as _html_escape
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
 from utils.formatting import fmt_marks
 import database.data as db
@@ -55,13 +56,13 @@ st.markdown(f"""
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
         <div>
             <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px;">
-                <span style="font-size: 28px;">{student.get('avatar', '🎓')}</span>
+                <span style="font-size: 28px;">{_html_escape(str(student.get('avatar', '🎓')))}</span>
                 <h2 style="font-size: 1.9rem; font-weight: 800; margin: 0; color: #0f172a;">
-                    Welcome back, {student['name']}!
+                    Welcome back, {_html_escape(str(student['name']))}!
                 </h2>
             </div>
             <p style="color: #475569; font-size: 0.95rem; margin: 0;">
-                Goal: <b style="color: #4f46e5;">{student.get('goal', 'Master AI')}</b> • Skill Track: <b style="color: #059669;">{student.get('skill_level', 'Beginner')}</b>
+                Goal: <b style="color: #4f46e5;">{_html_escape(str(student.get('goal', 'Master AI')))}</b> • Skill Track: <b style="color: #059669;">{_html_escape(str(student.get('skill_level', 'Beginner')))}</b>
             </p>
         </div>
         <div style="display: flex; gap: 12px;">
@@ -117,7 +118,7 @@ if st.session_state.get("notif_panel_open"):
                     title_md += "  ` NEW`"
                 st.markdown(title_md)
                 st.markdown(
-                    f"<div style='font-size:0.85rem;color:#475569;line-height:1.45;'>{n['message']}</div>",
+                    f"<div style='font-size:0.85rem;color:#475569;line-height:1.45;'>{_html_escape(str(n['message']))}</div>",
                     unsafe_allow_html=True,
                 )
                 st.caption(str(n["created_at"])[:16].replace("T", " "))
@@ -156,9 +157,9 @@ if latest_parent_note:
         <div style="display: flex; align-items: center; gap: 14px;">
             <span style="font-size: 28px;">💌</span>
             <div>
-                <span style="font-weight: 700; color: #86198f; font-size: 0.88rem;">Note from {latest_parent_note['parent_name']}:</span>
+                <span style="font-weight: 700; color: #86198f; font-size: 0.88rem;">Note from {_html_escape(str(latest_parent_note['parent_name']))}:</span>
                 <div style="color: #4a044e; font-size: 0.95rem; font-style: italic; margin-top: 2px;">
-                    "{latest_parent_note['message']}"
+                            "{_html_escape(str(latest_parent_note['message']))}"
                 </div>
             </div>
         </div>

@@ -41,6 +41,26 @@ class TestSessionToken(unittest.TestCase):
         self.assertIsNone(validate_student_token(
             issue_student_token(14, ttl=-10)))
 
+    def test_long_ttl_is_capped_and_roles_are_separated(self):
+        from utils.session_token import issue_portal_token, validate_portal_token
+        token = issue_student_token(14, ttl=365 * 24 * 60 * 60)
+        payload = json.loads(
+            base64.urlsafe_b64decode(
+                token.split(".")[1] + "=" * (-len(token.split(".")[1]) % 4)
+            )
+        )
+        self.assertLessEqual(payload["exp"] - payload["iat"], 8 * 60 * 60)
+        teacher = issue_portal_token("teacher", tid=22)
+        self.assertEqual(validate_portal_token(teacher)["role"], "teacher")
+        self.assertNotEqual(validate_portal_token(teacher)["role"], "student")
+
+    def test_restore_bridge_uses_session_storage_not_local_storage(self):
+        path = os.path.join(_ROOT, "static", "auth_bridge", "index.html")
+        with open(path, encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("sessionStorage", html)
+        self.assertIn("localStorage.removeItem", html)
+
     def test_token_malformed_rejected(self):
         for bad in ("", "abc", "v1.onlybody", "v2.x.y", None, 123, {"a": 1}):
             self.assertIsNone(validate_student_token(bad))

@@ -156,6 +156,12 @@ For Streamlit Community Cloud, add secrets in **App settings → Secrets** using
 LEARNAI_ADMIN_EMAIL = "admin@example.com"
 LEARNAI_ADMIN_PASSWORD_HASH = "<PBKDF2 hash generated locally>"
 LEARNAI_GEMINI_API_KEY = "<Gemini API key>"
+LEARNAI_DB_BACKEND = "postgres"
+DATABASE_URL = "postgresql://..."
+LEARNAI_SESSION_SECRET = "<at-least-32-random-characters>"
+LEARNAI_PG_POOL_MIN = "1"
+LEARNAI_PG_POOL_MAX = "5"
+LEARNAI_PG_CONNECT_TIMEOUT = "10"
 SMTP_EMAIL = "<sender address>"
 SMTP_APP_PASSWORD = "<mail provider app password>"
 ```
@@ -180,6 +186,46 @@ To configure Gemini and SMTP email delivery, set:
 LEARNAI_GEMINI_API_KEY=
 SMTP_EMAIL=
 SMTP_APP_PASSWORD=
+```
+
+## PostgreSQL test configuration
+
+PostgreSQL integration tests require an explicitly configured disposable test
+database. They do not accept `DATABASE_URL` for live prototype tests, and URLs
+whose database name is `neondb`, `production`, `prod`, or `learnai_prod` are
+refused by the test safety guard.
+
+Set one or both of the dedicated test variables only for a throwaway database:
+
+```bash
+LEARNAI_PG_TEST_URL=postgresql://user:password@host/disposable_database
+LEARNAI_TEST_DATABASE_URL=postgresql://user:password@host/disposable_database
+```
+
+Do not use the live application database or a production Neon database for
+tests. Keep credentials in environment variables or Streamlit secrets, never
+in source code.
+
+### Disposable Neon branch setup
+
+Create a separate Neon branch and a database whose name is clearly non-production,
+for example `learnai_test` or `learnai_p3_test`. Supply only that branch URL:
+
+```bash
+set LEARNAI_PG_TEST_URL=postgresql://USER:PASSWORD@HOST/learnai_test
+set LEARNAI_DB_BACKEND=postgres
+python scripts/verify_pg_schema.py
+python -m unittest tests.test_pg_backend tests.test_pg_integration tests.test_pg_workflows tests.test_maintenance_pg
+```
+
+Apply the checked-in DDL to the disposable branch before running integration
+tests. Do not apply `pg_schema.sql` to `neondb`, `production`, `prod`, or
+`learnai_prod`. The migration script refuses these names in disposable mode:
+
+```bash
+set MIGRATION_TARGET_URL=postgresql://USER:PASSWORD@HOST/learnai_test
+python scripts/migrate_sqlite_to_pg.py --verify --target-dsn "%MIGRATION_TARGET_URL%" --require-disposable
+python scripts/migrate_sqlite_to_pg.py --execute --target-dsn "%MIGRATION_TARGET_URL%" --require-disposable
 ```
 
 Email verification continues to work in local/demo mode without SMTP settings; the generated verification code is shown in the app.

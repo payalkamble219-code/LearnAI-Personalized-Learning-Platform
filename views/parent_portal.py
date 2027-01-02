@@ -200,8 +200,8 @@ with col_top1:
         <div style="display: flex; align-items: center; gap: 10px;">
             <span style="font-size: 20px;">🛡️</span>
             <div>
-                <span style="font-weight: 700; color: #0f172a; font-size: 0.92rem;">Guardian: {parent_user.get('parent_name', 'Guardian')}</span>
-                <span style="color: #64748b; font-size: 0.82rem; margin-left: 8px;">(Linked Child: <b style="color: #4f46e5;">{student_name}</b> • {student_email})</span>
+                <span style="font-weight: 700; color: #0f172a; font-size: 0.92rem;">Guardian: {_html_escape(str(parent_user.get('parent_name', 'Guardian')))}</span>
+                <span style="color: #64748b; font-size: 0.82rem; margin-left: 8px;">(Linked Child: <b style="color: #4f46e5;">{_html_escape(str(student_name))}</b> • {_html_escape(str(student_email))})</span>
             </div>
         </div>
         <span style="background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; padding: 2px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: 700;">
@@ -305,13 +305,13 @@ st.markdown(f"""
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
         <div style="display: flex; align-items: center; gap: 14px;">
             <div style="font-size: 40px; background: #eef2ff; border-radius: 50%; width: 64px; height: 64px; display: flex; align-items: center; justify-content: center;">
-                {selected_student.get('avatar', '🎓')}
+                {_html_escape(str(selected_student.get('avatar', '🎓')))}
             </div>
             <div>
-                <h3 style="margin: 0; color: #0f172a; font-weight: 800;">{student_name}</h3>
+                <h3 style="margin: 0; color: #0f172a; font-weight: 800;">{_html_escape(str(student_name))}</h3>
                 <div style="color: #64748b; font-size: 0.88rem; margin-top: 2px;">
-                    Enrolled Goal: <b style="color: #4f46e5;">{selected_student.get('goal', 'Artificial Intelligence')}</b>
-                    • Skill Tier: <b style="color: #059669;">{selected_student.get('skill_level', 'Intermediate')}</b>
+                    Enrolled Goal: <b style="color: #4f46e5;">{_html_escape(str(selected_student.get('goal', 'Artificial Intelligence')))}</b>
+                    • Skill Tier: <b style="color: #059669;">{_html_escape(str(selected_student.get('skill_level', 'Intermediate')))}</b>
                 </div>
             </div>
         </div>
@@ -457,12 +457,12 @@ with tab_tutor:
     if not user_questions:
         st.info("The student has not asked any questions to the AI Tutor yet.")
     else:
-        st.markdown(f"<div style='font-size: 0.9rem; color: #4f46e5; font-weight: 700; margin-bottom: 12px;'>Recent Questions Asked by {student_name} ({len(user_questions)} total):</div>", unsafe_allow_html=True)
+        st.markdown(f"<div style='font-size: 0.9rem; color: #4f46e5; font-weight: 700; margin-bottom: 12px;'>Recent Questions Asked by {_html_escape(str(student_name))} ({len(user_questions)} total):</div>", unsafe_allow_html=True)
         for q in user_questions[-6:]:
             st.markdown(f"""
             <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; margin-bottom: 8px; display: flex; align-items: center; gap: 10px;">
                 <span style="font-size: 20px;">💡</span>
-                <span style="color: #0f172a; font-weight: 600; font-size: 0.92rem;">"{q['content']}"</span>
+                <span style="color: #0f172a; font-weight: 600; font-size: 0.92rem;">"{_html_escape(str(q['content']))}"</span>
             </div>
             """, unsafe_allow_html=True)
 
@@ -471,7 +471,7 @@ with tab_tutor:
 # -------------------------------------------------------------
 with tab_guidance:
     st.markdown("<h4 style='color: #0f172a; font-weight: 700; margin-top: 10px;'>AI-Generated Home Support Guidance</h4>", unsafe_allow_html=True)
-    st.markdown(f"<p style='color: #64748b; font-size: 0.9rem;'>Tailored recommendations to help you empower <b>{student_name}</b> at home:</p>", unsafe_allow_html=True)
+    st.markdown(f"<p style='color: #64748b; font-size: 0.9rem;'>Tailored recommendations to help you empower <b>{_html_escape(str(student_name))}</b> at home:</p>", unsafe_allow_html=True)
 
     recent_weak = "Machine Learning Model Selection and Overfitting"
     for a in assessments:
@@ -484,19 +484,19 @@ with tab_guidance:
             "border": "#10b981",
             "title_color": "#065f46",
             "title": "1. Celebrate Their Consistency 🔥",
-            "desc": f"{student_name} is currently on a <b>{streak}-day active learning streak</b>! Regular positive reinforcement for showing up every day builds strong discipline for technical careers."
+            "desc": f"{_html_escape(str(student_name))} is currently on a <b>{streak}-day active learning streak</b>! Regular positive reinforcement for showing up every day builds strong discipline for technical careers."
         },
         {
             "border": "#4f46e5",
             "title_color": "#3730a3",
             "title": "2. Encourage Hands-On Python Practice 💻",
-            "desc": f"The <b>Curriculum & Tracks</b> includes editable Python examples and study notes. Ask {student_name} to explain an example they have been reviewing."
+            "desc": f"The <b>Curriculum & Tracks</b> includes editable Python examples and study notes. Ask {_html_escape(str(student_name))} to explain an example they have been reviewing."
         },
         {
             "border": "#f59e0b",
             "title_color": "#92400e",
             "title": "3. Support Target Weak Areas 🎯",
-            "desc": f"Recent quiz diagnostics suggest reinforcing fundamentals in <i>{recent_weak}</i>. Encourage taking another short 3-question diagnostic quiz under <b>Diagnostic Quizzes</b>."
+            "desc": f"Recent quiz diagnostics suggest reinforcing fundamentals in <i>{_html_escape(str(recent_weak))}</i>. Encourage taking another short 3-question diagnostic quiz under <b>Diagnostic Quizzes</b>."
         }
     ]
 
@@ -511,7 +511,7 @@ with tab_guidance:
 # -------------------------------------------------------------
 with tab_notes:
     st.markdown("<h4 style='color: #0f172a; font-weight: 700; margin-top: 10px;'>Send an Encouraging Note to Your Child</h4>", unsafe_allow_html=True)
-    st.markdown(f"<p style='color: #64748b; font-size: 0.9rem;'>Notes sent here will be displayed directly on {student_name}'s main dashboard as a motivational banner!</p>", unsafe_allow_html=True)
+    st.markdown(f"<p style='color: #64748b; font-size: 0.9rem;'>Notes sent here will be displayed directly on {_html_escape(str(student_name))}'s main dashboard as a motivational banner!</p>", unsafe_allow_html=True)
 
     with st.form("parent_note_form", clear_on_submit=True):
         p_name = st.text_input("Your Name / Relationship", value=parent_user.get("parent_name", "Mom & Dad"))
@@ -534,11 +534,11 @@ with tab_notes:
             st.markdown(f"""
             <div style="background: #fdf4ff; border: 1px solid #f0abfc; border-radius: 12px; padding: 14px 18px; margin-bottom: 10px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                    <b style="color: #86198f;">From: {note['parent_name']}</b>
+                    <b style="color: #86198f;">From: {_html_escape(str(note['parent_name']))}</b>
                     <span style="color: #a21caf; font-size: 0.8rem;">{note.get('created_at', '')[:16]}</span>
                 </div>
                 <div style="color: #4a044e; font-size: 0.92rem; font-style: italic;">
-                    "{note['message']}"
+                    "{_html_escape(str(note['message']))}"
                 </div>
             </div>
             """, unsafe_allow_html=True)

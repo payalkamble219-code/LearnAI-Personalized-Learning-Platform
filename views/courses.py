@@ -4,6 +4,9 @@ import html
 import json
 import re
 import sqlite3
+import sys
+sys.path.insert(0, '.')
+from playground_examples import EXAMPLE_1, EXAMPLE_2, EXAMPLE_3, EXAMPLE_4, EXAMPLE_5
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 from utils.ui_theme import apply_custom_theme, render_sidebar_header
@@ -1111,6 +1114,18 @@ with tab_active:
                                                     f"{item['question_id']}: "
                                                     f"{item['explanation']}"
                                                 )
+                                        if not previous_result.get("passed"):
+                                            st.warning(
+                                                "Complete Remedial Learning (Basic → Intermediate → Advanced → Retest) "
+                                                "to master this topic and unlock the next one."
+                                            )
+                                            if st.button(
+                                                "🩹 Start Remedial Learning",
+                                                key=f"quiz_fail_remedial_{topic['id']}",
+                                                type="primary",
+                                            ):
+                                                st.session_state["remedial_topic_id"] = topic["id"]
+                                                st.switch_page("views/remedial.py")
 
         for mod in (active_course['modules'] if active_course.get("course_type") == "legacy" else []):
             is_done = mod['id'] in completed_ids
@@ -1137,16 +1152,12 @@ with tab_active:
                 else:
                     st.error(f"Lesson resources are missing for {active_course['title']}, module {mod['id']}.")
 
-                # Preset code for this specific module
-                default_snippet = f"""# Interactive Sandbox: {mod['title']}
-import numpy as np
-
-# Sample matrix vectorization demonstration
-data = np.arange(1, 10).reshape((3, 3))
-print("Original Matrix (3x3):\\n", data)
-print("Row-wise Sum:", data.sum(axis=1))
-print("Normalized Matrix (0 to 1):\\n", (data - data.min()) / (data.max() - data.min()))
-"""
+                # Preset code for this specific module - maps module_id directly to EXAMPLE_N
+                _mid = mod.get("id", 1)
+                if 1 <= _mid <= 30:
+                    default_snippet = globals()[f"EXAMPLE_{_mid}"]
+                else:
+                    default_snippet = EXAMPLE_1
 
                 st.markdown("##### 💻 Interactive Code Playground")
                 user_code = st.text_area(

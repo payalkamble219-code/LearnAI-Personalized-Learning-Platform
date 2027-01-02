@@ -12,6 +12,13 @@ CREATE TABLE students (
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         , goal TEXT DEFAULT 'Master Artificial Intelligence', skill_level TEXT DEFAULT 'Beginner', streak_days BIGINT DEFAULT 3, xp_points BIGINT DEFAULT 150, avatar TEXT DEFAULT '🎓');
 
+CREATE TABLE IF NOT EXISTS auth_login_attempts (
+    identifier TEXT PRIMARY KEY,
+    failed_count BIGINT NOT NULL DEFAULT 0,
+    locked_until DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+);
+
 CREATE TABLE academic_programs (
             code TEXT PRIMARY KEY,
             name TEXT NOT NULL UNIQUE,
@@ -488,7 +495,7 @@ CREATE TABLE remedial_plans (
             topic_id BIGINT NOT NULL,
             course_id BIGINT NOT NULL,
             status TEXT NOT NULL DEFAULT 'active'
-                CHECK (status IN ('active', 'lessons_completed')),
+                CHECK (status IN ('active', 'lessons_completed', 'completed')),
             current_level BIGINT NOT NULL DEFAULT 1
                 CHECK (current_level BETWEEN 1 AND 3),
             cycle_count BIGINT NOT NULL DEFAULT 0,

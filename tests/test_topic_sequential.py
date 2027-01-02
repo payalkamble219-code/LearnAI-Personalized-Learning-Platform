@@ -1232,11 +1232,14 @@ class QuizStateSessionRegressionTests(unittest.TestCase):
         at.session_state[f"quiz_started_{self.s1}_{self.t1}"] = True
         at.run()
         self.assertFalse(at.exception)
-        self.assertTrue(at.session_state.get(f"quiz_started_{self.s1}_{self.t1}"))
+        started_key = f"quiz_started_{self.s1}_{self.t1}"
+        self.assertIn(started_key, at.session_state)
+        self.assertTrue(at.session_state[started_key])
         self.assertTrue(len(at.radio) > 0)
         at2 = at.run()
         self.assertFalse(at2.exception)
-        self.assertTrue(at2.session_state.get(f"quiz_started_{self.s1}_{self.t1}"))
+        self.assertIn(started_key, at2.session_state)
+        self.assertTrue(at2.session_state[started_key])
         self.assertTrue(len(at2.radio) > 0)
 
     def test_duplicate_stale_quiz_keys_are_cleared_for_non_quiz_pending(self):

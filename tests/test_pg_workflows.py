@@ -9,7 +9,12 @@ import os
 import unittest
 import uuid
 
-PG_URL = os.environ.get("LEARNAI_PG_TEST_URL", "")
+try:
+    from tests.postgres_test_config import disposable_pg_url
+except ModuleNotFoundError:
+    from postgres_test_config import disposable_pg_url
+
+PG_URL = disposable_pg_url(os.environ, "LEARNAI_PG_TEST_URL")
 
 
 def _pk_columns(cur, table):
@@ -157,6 +162,7 @@ def _purge_fixture_rows(conn, seeds):
 class TestPgWorkflows(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._original_backend = os.environ.get("LEARNAI_DB_BACKEND")
         os.environ["LEARNAI_DB_BACKEND"] = "postgres"
         os.environ["DATABASE_URL"] = PG_URL
         from database import data
@@ -323,7 +329,10 @@ class TestPgWorkflows(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
-        os.environ.pop("LEARNAI_DB_BACKEND", None)
+        if cls._original_backend is None:
+            os.environ.pop("LEARNAI_DB_BACKEND", None)
+        else:
+            os.environ["LEARNAI_DB_BACKEND"] = cls._original_backend
 
     def _student(self):
         email = f"{self.tag.lower()}_{uuid.uuid4().hex[:6]}@example.test"

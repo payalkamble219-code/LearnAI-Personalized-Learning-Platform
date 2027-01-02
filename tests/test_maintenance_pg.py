@@ -10,23 +10,38 @@ Skipped entirely when the env var is unset.
 import os
 import unittest
 
+try:
+    from tests.postgres_test_config import disposable_pg_url
+except ModuleNotFoundError:
+    from postgres_test_config import disposable_pg_url
+
+
 _FLAG = "LEARNAI_MAINTENANCE_MODE"
+PG_TEST_URL = disposable_pg_url(os.environ, "LEARNAI_TEST_DATABASE_URL")
 
 
 @unittest.skipUnless(
-    os.environ.get("LEARNAI_TEST_DATABASE_URL"),
+    PG_TEST_URL,
     "LEARNAI_TEST_DATABASE_URL not set (disposable PG required)",
 )
 class PGCommitProtectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ["DATABASE_URL"] = os.environ["LEARNAI_TEST_DATABASE_URL"]
+        cls._original_backend = os.environ.get("LEARNAI_DB_BACKEND")
+        os.environ["DATABASE_URL"] = PG_TEST_URL
         os.environ["LEARNAI_DB_BACKEND"] = "postgres"
         from database import pg  # noqa: PLC0415
 
         cls.pg = pg
         # ensure schema exists on the disposable DB
         cls.pg.get_wrapped_pg_connection().close()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._original_backend is None:
+            os.environ.pop("LEARNAI_DB_BACKEND", None)
+        else:
+            os.environ["LEARNAI_DB_BACKEND"] = cls._original_backend
 
     def setUp(self):
         self._env = dict(os.environ)
@@ -129,7 +144,7 @@ class PGCommitProtectionTests(unittest.TestCase):
         """
         import psycopg  # noqa: PLC0415
 
-        dsn = os.environ["LEARNAI_TEST_DATABASE_URL"]
+        dsn = PG_TEST_URL
         conn = self.pg.get_pooled_wrapped_pg_connection()
         backend_pid = conn._conn.info.backend_pid
         conn.close()  # return (now-idle) connection to the pool

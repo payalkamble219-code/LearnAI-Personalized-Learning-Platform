@@ -317,6 +317,8 @@ def main() -> int:
                     help="run post-load verification against target")
     ap.add_argument("--allow-production", action="store_true",
                     help="required when target database is 'neondb'")
+    ap.add_argument("--require-disposable", action="store_true",
+                    help="block known production database names before any PG connection")
     ap.add_argument("--tables", default=None,
                     help="comma-separated subset of tables (rehearsal)")
     ap.add_argument("--resume", action="store_true",
@@ -346,6 +348,18 @@ def main() -> int:
         pg_con = psycopg.connect(dsn)
         try:
             cur = pg_con.cursor()
+            if args.require_disposable:
+                target_db = cur.execute(
+                    "SELECT current_database()"
+                ).fetchone()[0].strip().lower()
+                if target_db in {"neondb", "production", "prod", "learnai_prod"}:
+                    print(
+                        "ERROR: disposable mode refused known production database "
+                        f"name '{target_db}'",
+                        file=sys.stderr,
+                    )
+                    pg_con.close()
+                    return 2
             if _is_production(cur) and not args.allow_production:
                 print("ERROR: target is production 'neondb'; pass --allow-production",
                       file=sys.stderr)

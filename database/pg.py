@@ -335,6 +335,29 @@ def _tables_with_id_column(raw_connection) -> set:
     return _ID_TABLE_CACHE
 
 
+def _table_has_id_column(raw_connection, table_name: str) -> bool:
+    """Check one table directly when a stale/global cache may not include it."""
+    if table_name in _tables_with_id_column(raw_connection):
+        return True
+    try:
+        cur = raw_connection.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = 'public' "
+            "AND table_name = %s AND column_name = 'id'",
+            (table_name,),
+        )
+        found = cur.fetchone() is not None
+        if found:
+            global _ID_TABLE_CACHE
+            with _ID_TABLE_CACHE_LOCK:
+                if _ID_TABLE_CACHE is None:
+                    _ID_TABLE_CACHE = set()
+                _ID_TABLE_CACHE.add(table_name)
+        return found
+    except Exception:
+        return False
+
+
 class WrappedPGCursor:
     """Cursor wrapper translating '?'->'%s' and emulating sqlite3 semantics.
 
@@ -385,7 +408,7 @@ class WrappedPGCursor:
         table = match.group(1)
         if self._raw_connection is None:
             return False
-        if table not in _tables_with_id_column(self._raw_connection):
+        if not _table_has_id_column(self._raw_connection, table):
             return False
         return True
 
