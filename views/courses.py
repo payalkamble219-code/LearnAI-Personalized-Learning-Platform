@@ -4,8 +4,6 @@ import html
 import json
 import re
 import sqlite3
-import sys
-sys.path.insert(0, '.')
 from playground_examples import EXAMPLE_1, EXAMPLE_2, EXAMPLE_3, EXAMPLE_4, EXAMPLE_5
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
